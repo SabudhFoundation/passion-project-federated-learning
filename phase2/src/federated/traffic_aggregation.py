@@ -127,6 +127,26 @@ def aggregation_weights(Z, sizes, coef=(1.0,) * 6, floor=0.1, eps=EPS,
     return weights, {"normalized": Zn, "score": score, "traffic": traffic, "fedavg": fedavg}
 
 
+def async_weight_fn(Z, coef=(1.0,) * 6, floor=0.1, penalize_instability=False):
+    """Traffic weights for a buffer of async updates (BufferedAsyncAggregator.weight_fn).
+
+    Each update gets its client's row of Z, with R replaced by the update's
+    staleness, so fresher updates score higher on the (inverted) recency term.
+    Min-max normalisation runs over the updates in the buffer.
+    """
+    Z = np.asarray(Z, dtype=np.float64)
+
+    def weight_fn(buffer, staleness):
+        Zb = Z[[u.client_id for u in buffer]].copy()
+        Zb[:, R] = staleness
+        w, parts = aggregation_weights(Zb, [u.num_examples for u in buffer], coef, floor,
+                                       penalize_instability=penalize_instability)
+        return w, {"traffic_weights": parts["traffic"].tolist(),
+                   "normalized": parts["normalized"].tolist()}
+
+    return weight_fn
+
+
 def parse_coef(text):
     """'a,b,g,d,e,h' -> list of 6 floats (for argparse)."""
     vals = [float(x) for x in text.split(",")]

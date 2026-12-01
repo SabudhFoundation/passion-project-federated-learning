@@ -23,6 +23,40 @@ N_ROUNDS = 120
 LOCAL_STEPS = 5
 LOCAL_LR = 0.05
 
+class ClientDelays:
+    """Simulated time each client takes to produce one update (pull, train, upload).
+
+    Every client k gets a base time b_k ~ LogNormal(0, spread), rescaled so the
+    mean over clients is 1, so one time unit is roughly one average local update.
+    Each update then takes b_k * j with j ~ LogNormal(0, jitter) drawn fresh.
+    spread = jitter = 0 gives every update a time of exactly 1.0, so all clients
+    land together, which is the synchronous case. zero=True makes every time 0.
+    Seeded on its own generator, so it does not touch torch or np.random.
+    """
+
+    def __init__(self, n_clients: int, seed: int = 0, spread: float = 0.5,
+                 jitter: float = 0.2, zero: bool = False):
+        if spread < 0 or jitter < 0:
+            raise ValueError("spread and jitter must be >= 0")
+        self.rng = np.random.default_rng(seed)
+        self.jitter = jitter
+        self.zero = zero
+        if zero:
+            self.base = np.zeros(n_clients)
+        elif spread > 0:
+            b = self.rng.lognormal(0.0, spread, size=n_clients)
+            self.base = b / b.mean()
+        else:
+            self.base = np.ones(n_clients)
+
+    def __call__(self, client_id: int) -> float:
+        if self.zero:
+            return 0.0
+        if self.jitter > 0:
+            return float(self.base[client_id] * self.rng.lognormal(0.0, self.jitter))
+        return float(self.base[client_id])
+
+
 def make_federation(seed: int = 0):
     """Non-IID clients sharing one ground-truth mapping."""
     rng = np.random.default_rng(seed)

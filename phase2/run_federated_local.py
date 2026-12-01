@@ -11,9 +11,18 @@ from pathlib import Path
 
 import numpy as np
 
+from src.federated.sim_intermittency import ClientDelays
+from src.federated.strategy_buffered_async import (
+    BUFFERED,
+    STALENESS,
+    SYNC,
+    BufferedAsyncAggregator,
+    run_async,
+)
 from src.federated.traffic_aggregation import (
     METRICS,
     aggregation_weights,
+    async_weight_fn,
     client_metrics,
     metric_matrix,
     parse_coef,
@@ -54,7 +63,131 @@ def get_args():
     p.add_argument("--agg-penalize-instability", action="store_true",
                    help="traffic agg only: score sigma and Psi as (1 - normalised value), so "
                         "unstable clients get less weight (the paper's text; its Eq. 14 rewards them)")
-    return p.parse_args()
+    p.add_argument("--mode", choices=[SYNC, BUFFERED, STALENESS], default=SYNC,
+                   help="sync = one aggregation per round over all clients; buffered = async, "
+                        "aggregate every --buffer-size updates; staleness = buffered with stale "
+                        "updates discounted by (1+s)^-alpha. Async modes train rounds x clients "
+                        "updates in total, the same as sync (see README_PHASE2.md)")
+    p.add_argument("--buffer-size", type=int, default=2,
+                   help="async only: aggregate once this many updates have landed")
+    p.add_argument("--staleness-alpha", type=float, default=0.5,
+                   help="staleness mode only: weight discount (1+s)^-alpha")
+    p.add_argument("--delay-spread", type=float, default=0.5,
+                   help="async only: client speeds b_k ~ LogNormal(0, spread), mean 1")
+    p.add_argument("--delay-jitter", type=float, default=0.2,
+                   help="async only: each update takes b_k * LogNormal(0, jitter)")
+    args = p.parse_args()
+    if args.buffer_size < 1:
+        p.error("--buffer-size must be >= 1")
+    if args.staleness_alpha < 0:
+        p.error("--staleness-alpha must be >= 0")
+    return args
+
+def run_async_training(args, Z, global_sd, train_local, n_clients, set_state, global_model,
+                       log_round, device):
+    """Buffered or staleness-weighted async training (see run_async and README_PHASE2.md).
+
+    Trains args.rounds * n_clients client updates in total, the same budget as sync.
+    The val split is scored each time the applied updates pass another multiple of
+    n_clients ("round equivalents"), so history has the same length as in sync.
+    Returns (final global state dict, info dict for the json).
+    """
+    import torch
+
+    keys = list(global_sd)
+    dtypes = {k: global_sd[k].dtype for k in keys}
+
+    def to_numpy(sd):
+        return [sd[k].detach().cpu().numpy() for k in keys]
+
+    def to_state(arrs):
+        return {k: torch.from_numpy(np.asarray(a)).to(device=device, dtype=dtypes[k])
+                for k, a in zip(keys, arrs)}
+
+    weight_fn = None
+    if args.agg == "traffic":
+        # Same weights as sync traffic, computed over the updates in the buffer, with
+        # R_k replaced by each update's staleness, so fresher updates score higher.
+        weight_fn = async_weight_fn(Z, args.agg_coef, args.agg_floor,
+                                    penalize_instability=args.agg_penalize_instability)
+
+    delays = ClientDelays(n_clients, seed=args.seed, spread=args.delay_spread,
+                          jitter=args.delay_jitter)
+    agg = BufferedAsyncAggregator(mode=args.mode, buffer_size=args.buffer_size,
+                                  staleness_alpha=args.staleness_alpha, weight_fn=weight_fn)
+    agg.initialise(to_numpy(global_sd))
+    total = args.rounds * n_clients
+    print(f"async {args.mode}: {total} updates, buffer {args.buffer_size}"
+          + (f", alpha {args.staleness_alpha}" if args.mode == STALENESS else "")
+          + " | client base times " + " ".join(f"{b:.2f}" for b in delays.base) + "\n", flush=True)
+
+    trained = 0
+
+    def train(c, params):
+        nonlocal trained
+        state, n = train_local(c, to_state(params))
+        trained += 1
+        print(f"  update {trained}/{total}: client {c + 1}/{n_clients} trained from v{agg.version}",
+              flush=True)
+        return to_numpy(state), n
+
+    last_round = 0
+    window_start = 0
+
+    def weight_share(entries):
+        """Mean over aggregations of each client's total weight in that aggregation."""
+        share = np.zeros(n_clients)
+        for e in entries:
+            for c, w in zip(e["clients"], e["weights"]):
+                share[c] += w
+        return (share / max(len(entries), 1)).tolist()
+
+    def on_aggregate(a):
+        nonlocal last_round, window_start
+        e = a.aggregation_log[-1]
+        print(f"  agg {e['index'] + 1} -> v{a.version} at t={e['time']:.2f} | clients "
+              f"{[c + 1 for c in e['clients']]} | staleness {e['staleness']} | weights "
+              + " ".join(f"{w:.3f}" for w in e["weights"]), flush=True)
+        rnd = a.n_updates_applied // n_clients
+        if rnd > last_round:
+            set_state(global_model, to_state(a.get_global()))
+            window = a.aggregation_log[window_start:]
+            log_round(rnd, {"agg_weights": weight_share(window),
+                            "updates": a.n_updates_applied,
+                            "aggregations": a.n_aggregations,
+                            "sim_time": e["time"],
+                            "mean_staleness": float(np.mean(a.staleness_log))})
+            last_round = rnd
+            window_start = len(a.aggregation_log)
+
+    updates = run_async(agg, n_clients, total, delays, train, on_aggregate)
+    final_sd = to_state(agg.get_global())
+    set_state(global_model, final_sd)
+
+    s = agg.summary()
+    counts = np.bincount([u["client"] for u in updates], minlength=n_clients).tolist()
+    info = {
+        "mode": args.mode,
+        "buffer_size": args.buffer_size,
+        "staleness_alpha": args.staleness_alpha if args.mode == STALENESS else None,
+        "delay_spread": args.delay_spread,
+        "delay_jitter": args.delay_jitter,
+        "client_base_time": delays.base.tolist(),
+        "total_updates": total,
+        "aggregations": s["aggregations"],
+        "mean_staleness": s["mean_staleness"],
+        "max_staleness": s["max_staleness"],
+        "updates_per_client": counts,
+        "weight_share_per_client": weight_share(agg.aggregation_log),
+        "sim_time_end": updates[-1]["time"],
+        "updates": updates,
+        "aggregation_log": agg.aggregation_log,
+    }
+    print(f"\nasync {args.mode} | {s['aggregations']} aggregations | staleness mean "
+          f"{s['mean_staleness']:.2f} max {s['max_staleness']} | updates per client {counts} | "
+          f"sim time {info['sim_time_end']:.2f}")
+    return final_sd, info
+
 
 def main():
     args = get_args()
@@ -105,7 +238,8 @@ def main():
           f"|  total params: {global_model.n_params():,}")
     print(f"Clients: {len(partitions)}  |  rounds: {args.rounds}  |  "
           f"resample: {args.resample}  |  batch: {args.batch_size}  |  device: {device}  |  "
-          f"agg: {args.agg}{' (penalize instability)' if args.agg_penalize_instability else ''}\n")
+          f"agg: {args.agg}{' (penalize instability)' if args.agg_penalize_instability else ''}  |  "
+          f"mode: {args.mode}\n")
 
     # Traffic-aware agg: client metrics from the training split only. The training
     # data is fixed, so the metrics (and weights) are the same every round.
@@ -116,6 +250,9 @@ def main():
         agg_info.update({"coef": args.agg_coef, "floor": args.agg_floor,
                          "penalize_instability": args.agg_penalize_instability,
                          "metric_names": list(METRICS), "metrics": Z.tolist()})
+        if args.mode != SYNC:
+            # async: R is replaced per update by its staleness (see run_async_training)
+            agg_info["recency"] = "staleness"
         print("traffic agg metrics (train split): " + "  ".join(f"{m:>9}" for m in METRICS))
         for c, row in zip(clients_np, Z):
             print(f"  {c['name']:30}" + "  ".join(f"{v:9.3f}" for v in row))
@@ -196,35 +333,59 @@ def main():
                     prm.copy_(torch.round(prm / scale).clamp(-127, 127) * scale)
         return q
 
+    def train_local(ci, start_sd):
+        """Local training on client ci from start_sd. Returns (state dict, train examples)."""
+        train_loader = partitions[ci][0]
+        model = new_model()
+        set_state(model, start_sd)
+        adj_mask, adj_norm = adjacencies[ci]
+
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+        crit = nn.HuberLoss()
+        model.train()
+        for _ in range(args.local_epochs):
+            for bi, (xb, yb) in enumerate(train_loader):
+                if args.max_batches and bi >= args.max_batches:
+                    break
+                xb = xb.to(device)
+                yb = yb.to(device)
+                opt.zero_grad()
+                loss = crit(model(xb, adj_mask, adj_norm), yb)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+        return get_state(model), len(train_loader.dataset)
+
     global_sd = get_state(global_model)
     history = []
+    async_info = None
     t_start = time.time()
+    val_loaders = [v for _t, v in partitions]
 
-    for rnd in range(1, args.rounds + 1):
+    def log_round(rnd, extra):
+        r = score(global_model, val_loaders)
+        mins = (time.time() - t_start) / 60
+        print(f"round {rnd:2d} | MAE {r['mae']:7.3f} | RMSE {r['rmse']:7.3f} | "
+              f"MAPE {r['mape']:6.2f}% | R2 {r['r2']:+.3f} | {mins:.1f} min", flush=True)
+        r["round"] = rnd
+        r["minutes"] = round(mins, 2)
+        r.update(extra)
+        history.append(r)
+
+    if args.mode != SYNC:
+        global_sd, async_info = run_async_training(
+            args, Z if args.agg == "traffic" else None, global_sd, train_local,
+            len(partitions), set_state, global_model, log_round, device)
+
+    sync_rounds = args.rounds if args.mode == SYNC else 0
+    for rnd in range(1, sync_rounds + 1):
         local_states, sizes = [], []
 
-        for ci, (train_loader, _val) in enumerate(partitions):
-            model = new_model()
-            set_state(model, deepcopy(global_sd))
-            adj_mask, adj_norm = adjacencies[ci]
-
-            opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
-            crit = nn.HuberLoss()
-            model.train()
-            for _ in range(args.local_epochs):
-                for bi, (xb, yb) in enumerate(train_loader):
-                    if args.max_batches and bi >= args.max_batches:
-                        break
-                    xb = xb.to(device)
-                    yb = yb.to(device)
-                    opt.zero_grad()
-                    loss = crit(model(xb, adj_mask, adj_norm), yb)
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    opt.step()
+        for ci in range(len(partitions)):
+            state, n = train_local(ci, deepcopy(global_sd))
             print(f"  round {rnd} client {ci + 1}/{len(partitions)} done", flush=True)
-            local_states.append(get_state(model))
-            sizes.append(len(train_loader.dataset))
+            local_states.append(state)
+            sizes.append(n)
 
         # FedAvg: example-weighted average of client weights.
         # Traffic: same weighted average, with weights from the traffic metrics.
@@ -249,15 +410,12 @@ def main():
         set_state(global_model, global_sd)
 
         # Evaluate the new global model on each client's val split.
-        val_loaders = [v for _t, v in partitions]
-        r = score(global_model, val_loaders)
-        mins = (time.time() - t_start) / 60
-        print(f"round {rnd:2d} | MAE {r['mae']:7.3f} | RMSE {r['rmse']:7.3f} | "
-              f"MAPE {r['mape']:6.2f}% | R2 {r['r2']:+.3f} | {mins:.1f} min", flush=True)
-        r["round"] = rnd
-        r["minutes"] = round(mins, 2)
-        r["agg_weights"] = [float(x) for x in w]
-        history.append(r)
+        log_round(rnd, {"agg_weights": [float(x) for x in w]})
+
+    if args.mode == SYNC:
+        n_up = args.rounds * len(partitions)
+        async_info = {"mode": SYNC, "total_updates": n_up, "aggregations": args.rounds,
+                      "mean_staleness": 0.0, "max_staleness": 0}
 
     # Final scoring: chosen split, full precision and with an int8 head.
     if args.eval_split == "test":
@@ -296,7 +454,7 @@ def main():
         with open(args.out, "w") as f:
             json.dump({"args": vars(args), "clients": [c["name"] for c in clients_np],
                        "head_params": n_head, "total_params": n_total,
-                       "comm": comm, "agg": agg_info, "rounds": history,
+                       "comm": comm, "agg": agg_info, "async": async_info, "rounds": history,
                        "final": {"split": args.eval_split, "fp32": final, "int8_head": final_int8}},
                       f, indent=2)
         print(f"saved results to {args.out}")
