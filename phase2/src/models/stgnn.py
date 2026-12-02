@@ -19,8 +19,31 @@ class DenseGCN(nn.Module):
         # x: (B, N, F_in), adj_norm: (N, N)
         return self.lin(torch.einsum("ij,bjf->bif", adj_norm, x))
 
+def neighbor_list(adj_mask: torch.Tensor):
+    """Dense 0/1 mask (N, N) -> (idx, valid), both (N, D) with D the max degree.
+
+    Row i lists the j with adj_mask[i, j] != 0, padded with index 0 and
+    valid = False. DenseGAT with this instead of the mask computes the same
+    attention over the same neighbours, without building (B, N, N) tensors.
+    """
+    nz = adj_mask != 0
+    deg = nz.sum(1)
+    D = max(int(deg.max().item()), 1)
+    order = torch.argsort((~nz).to(torch.int8), dim=1, stable=True)[:, :D]  # neighbours first, in j order
+    valid = torch.arange(D, device=adj_mask.device).unsqueeze(0) < deg.unsqueeze(1)
+    idx = torch.where(valid, order, torch.zeros_like(order))
+    return idx, valid
+
+
 class DenseGAT(nn.Module):
-    """Single-head graph attention, masked to the road-network adjacency."""
+    """Single-head graph attention, masked to the road-network adjacency.
+
+    adj_mask is either the dense (N, N) mask, or the (idx, valid) neighbour list
+    from neighbor_list(). Both give the same attention (same softmax over the same
+    neighbours, up to float rounding). The dense form builds (B, N, N) tensors,
+    which for the largest LargeST districts (N = 2352) is ~17 GB each at batch 64;
+    the neighbour form builds (B, N, D, F) with D the max degree (18 there).
+    """
 
     def __init__(self, in_features: int, out_features: int, dropout: float = 0.1):
         super().__init__()
@@ -35,6 +58,13 @@ class DenseGAT(nn.Module):
         h = self.lin(x)                       # (B, N, F_out)
         a_src = (h * self.att_src).sum(-1)    # (B, N)
         a_dst = (h * self.att_dst).sum(-1)    # (B, N)
+        if isinstance(adj_mask, (tuple, list)):
+            idx, valid = adj_mask             # (N, D)
+            e = F.leaky_relu(a_src.unsqueeze(2) + a_dst[:, idx], 0.2)   # (B, N, D)
+            e = e.masked_fill(~valid.unsqueeze(0), float("-inf"))
+            alpha = torch.softmax(e, dim=-1)
+            alpha = F.dropout(alpha, self.dropout, self.training)
+            return torch.einsum("bnd,bndf->bnf", alpha, h[:, idx])
         # e[b,i,j] = LeakyReLU(a_src[i] + a_dst[j])
         e = F.leaky_relu(a_src.unsqueeze(2) + a_dst.unsqueeze(1), 0.2)
         e = e.masked_fill(adj_mask.unsqueeze(0) == 0, float("-inf"))

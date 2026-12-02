@@ -13,6 +13,8 @@ back to reading an adjacency file if one is present.
 from __future__ import annotations
 
 import json
+import sys
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -110,6 +112,126 @@ def resample_tensor(tensor: np.ndarray, factor: int) -> np.ndarray:
     return out
 
 
+def _stream_npz_3d(path, factor: int, chunk_mb: int = 256):
+    """Read the first 3D array of an .npz and resample it, a few rows at a time.
+
+    Gives exactly resample_tensor(_pick_3d_array(np.load(path)), factor), but the
+    full-resolution array is never held in memory: rows are decompressed from the
+    zip member in chunks of whole resample blocks, resampled, and written into the
+    output. Peak memory is the resampled tensor plus one chunk, instead of about
+    twice the full-resolution tensor (5.9 GB for district 4 at 5-min, x2 for the
+    float32 copy). Returns None if the member can't be streamed (falls back to
+    np.load in load_district).
+    """
+    fmt = np.lib.format
+    with zipfile.ZipFile(path) as zf:
+        for member in zf.namelist():
+            if not member.endswith(".npy"):
+                continue
+            with zf.open(member) as f:
+                version = fmt.read_magic(f)
+                if version == (1, 0):
+                    shape, fortran, dtype = fmt.read_array_header_1_0(f)
+                elif version in ((2, 0), (3, 0)):
+                    shape, fortran, dtype = fmt.read_array_header_2_0(f)
+                else:
+                    return None
+                if len(shape) != 3:
+                    continue
+                if fortran or dtype.hasobject:
+                    return None
+                T, N, Fe = shape
+                factor = max(int(factor), 1)
+                T_out = T // factor
+                out = np.empty((T_out, N, Fe), dtype=np.float32)
+                row_bytes = N * Fe * dtype.itemsize
+                blocks_per_chunk = max(1, (chunk_mb << 20) // (row_bytes * factor))
+                done = 0
+                while done < T_out:
+                    nb = min(blocks_per_chunk, T_out - done)
+                    nbytes = nb * factor * row_bytes
+                    buf = f.read(nbytes)
+                    if len(buf) != nbytes:
+                        raise ValueError(f"{path}:{member} ended early")
+                    chunk = np.frombuffer(buf, dtype=dtype).reshape(nb * factor, N, Fe)
+                    chunk = chunk.astype(np.float32, copy=False)
+                    out[done:done + nb] = resample_tensor(chunk, factor)
+                    done += nb
+                return out
+    return None
+
+
+def find_district_dirs(data: str):
+    """district_* folders under one folder or several comma-separated ones.
+
+    Sorted by folder name (so a single folder gives the same client order as
+    before). The same district name in two folders is an error.
+    """
+    dirs = []
+    for root in [d.strip() for d in str(data).split(",") if d.strip()]:
+        found = sorted(Path(root).glob("district_*"))
+        if not found:
+            raise FileNotFoundError(f"no district_* folders under {root}")
+        dirs += [p for p in found if p.is_dir()]
+    names = [p.name for p in dirs]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise ValueError(f"districts found in more than one --data folder: {dup}")
+    return [str(p) for p in sorted(dirs, key=lambda p: p.name)]
+
+
+def peak_memory_mb():
+    """Peak memory of this process so far, in MB: {"rss": ..., "commit": ...}.
+
+    rss is the peak resident set (Linux/macOS ru_maxrss, Windows peak working
+    set). On Windows the working set can be smaller than what was allocated,
+    because Windows pages part of it out, so "commit" (peak private bytes) is
+    also given there and is the safer number. Values are None if unknown.
+    """
+    out = {"rss": None, "commit": None}
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class PMC(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t),
+                            ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t),
+                            ("PeakPagefileUsage", ctypes.c_size_t)]
+            pmc = PMC()
+            pmc.cb = ctypes.sizeof(PMC)
+            k32 = ctypes.WinDLL("kernel32")
+            psapi = ctypes.WinDLL("psapi")
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC),
+                                                   wintypes.DWORD]
+            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                out["rss"] = pmc.PeakWorkingSetSize / 2 ** 20
+                out["commit"] = pmc.PeakPagefileUsage / 2 ** 20
+            return out
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        out["rss"] = peak / 2 ** 20 if sys.platform == "darwin" else peak / 2 ** 10  # bytes vs KB
+    except Exception:
+        pass
+    return out
+
+
+def format_memory(m):
+    if m["rss"] is None:
+        return "unknown"
+    txt = f"{m['rss']:.0f} MB"
+    if m["commit"] is not None:
+        txt += f" (peak committed {m['commit']:.0f} MB)"
+    return txt
+
+
 def load_district(district_dir: str | Path, resample: int = 1):
     """Read one district: flow tensor, adjacency, and (if present) the flow scaler.
 
@@ -117,8 +239,11 @@ def load_district(district_dir: str | Path, resample: int = 1):
     """
     d = Path(district_dir)
 
-    tensor = _pick_3d_array(np.load(_find(d, FLOW_FILES)))   # (T, N, F)
-    tensor = resample_tensor(tensor, resample)
+    flow_path = _find(d, FLOW_FILES)
+    tensor = _stream_npz_3d(flow_path, resample)              # (T, N, F), never full-res
+    if tensor is None:
+        tensor = _pick_3d_array(np.load(flow_path))
+        tensor = resample_tensor(tensor, resample)
     N = tensor.shape[1]
 
     # Adjacency: use a file if present, else build from metadata coordinates.

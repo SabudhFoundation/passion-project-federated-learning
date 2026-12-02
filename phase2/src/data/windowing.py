@@ -98,7 +98,7 @@ def prepare_district_lazy(tensor: np.ndarray, lookback=LOOKBACK, horizon=HORIZON
     T = tensor.shape[0]
     tr, va, te = chronological_split(T, train, val)
 
-    scaled = tensor.astype(np.float32)
+    scaled = np.asarray(tensor, dtype=np.float32)   # no copy if already float32
     if scaler is None:
         scaler = Scaler.fit(tensor[tr][:, :, target_channel])
         scaled = scaled.copy()

@@ -162,5 +162,102 @@ class TestClientMetrics(unittest.TestCase):
         np.testing.assert_array_equal(Z[:, [V, MU, PHI, PSI]], 1)
 
 
+# Coefficient position (alpha..eta) -> the metric column it multiplies in Eq. 14.
+COEF_TO_COL = (V, SIGMA, MU, R, PHI, PSI)
+
+
+class TestSignedAggregation(unittest.TestCase):
+
+    def test_zero_coefficients_give_fedavg(self):
+        rng = np.random.default_rng(10)
+        for _ in range(100):
+            k = int(rng.integers(2, 10))
+            Z, sizes, _ = random_case(rng, k)
+            p = np.array(sizes, dtype=float) / np.sum(sizes)
+            for floor in FLOORS:
+                for temp in (0.1, 1.0, 5.0):
+                    w, parts = aggregation_weights(Z, sizes, [0.0] * 6, floor,
+                                                   signed=True, temperature=temp)
+                    np.testing.assert_allclose(parts["traffic"], p, rtol=0, atol=1e-15)
+                    np.testing.assert_allclose(w, p, rtol=0, atol=1e-15)
+
+    def test_flipping_a_sign_reverses_the_ranking(self):
+        rng = np.random.default_rng(11)
+        sizes = [1000] * 6                        # equal sizes: FedAvg adds no tilt
+        for trial in range(50):
+            Z, _, _ = random_case(rng, k=6)
+            j = trial % 6
+            col = COEF_TO_COL[j]
+            if col == R:
+                Z[:, R] = rng.permutation(50)[:6]   # distinct recency values (no ties)
+            c = float(rng.uniform(0.2, 1.5))
+            coef = np.zeros(6)
+            coef[j] = c
+            w_pos, _ = aggregation_weights(Z, sizes, coef, 0.1, signed=True)
+            w_neg, _ = aggregation_weights(Z, sizes, -coef, 0.1, signed=True)
+            # the client ranking by weight follows the metric one way, then the other
+            order_pos = np.argsort(w_pos, kind="stable")
+            order_neg = np.argsort(w_neg, kind="stable")
+            np.testing.assert_array_equal(order_pos, order_neg[::-1])
+            zn = np.argsort(-Z[:, R] if col == R else Z[:, col], kind="stable")
+            np.testing.assert_array_equal(order_pos, zn)
+
+    def test_flipping_a_sign_reverses_its_effect_with_other_terms(self):
+        # log traffic weight = score / T + log p_k - const, and score is linear in
+        # each coefficient, so metric j moves client a against client b by
+        # +c_j (z_aj - z_bj) / T and -c_j (z_aj - z_bj) / T after the flip.
+        rng = np.random.default_rng(12)
+        for trial in range(100):
+            Z, sizes, _ = random_case(rng, k=5)
+            coef = rng.uniform(-1.5, 1.5, size=6)
+            j = trial % 6
+            temp = float(rng.uniform(0.3, 3.0))
+            base = coef.copy()
+            base[j] = 0.0
+            flip = coef.copy()
+            flip[j] = -coef[j]
+
+            def log_ratio(cf):
+                _, parts = aggregation_weights(Z, sizes, cf, 0.0, signed=True, temperature=temp)
+                t = np.log(parts["traffic"])
+                return t - t[0]
+
+            effect_pos = log_ratio(coef) - log_ratio(base)
+            effect_neg = log_ratio(flip) - log_ratio(base)
+            np.testing.assert_allclose(effect_neg, -effect_pos, rtol=0, atol=1e-9)
+
+    def test_weights_sum_to_one_and_stay_above_floor(self):
+        rng = np.random.default_rng(13)
+        for _ in range(300):
+            k = int(rng.integers(2, 10))
+            Z, sizes, _ = random_case(rng, k)
+            coef = rng.uniform(-1.5, 1.5, size=6) * float(rng.choice([1, 10, 200]))
+            floor = float(rng.choice([0.0, 0.05, 0.1, 0.5, 1.0, rng.uniform(0, 1)]))
+            temp = float(rng.choice([0.01, 0.1, 1.0, 10.0]))
+            pen = bool(rng.integers(0, 2))
+            w, parts = aggregation_weights(Z, sizes, coef, floor, signed=True,
+                                           temperature=temp, penalize_instability=pen)
+            p = np.array(sizes, dtype=float) / np.sum(sizes)
+            self.assertTrue(np.isfinite(w).all())
+            self.assertAlmostEqual(w.sum(), 1.0, places=12)
+            self.assertAlmostEqual(parts["traffic"].sum(), 1.0, places=12)
+            self.assertTrue((w >= floor * p - 1e-15).all(), (w, floor * p))
+
+    def test_negative_coef_needs_signed(self):
+        Z = np.random.default_rng(14).uniform(1, 10, size=(4, 6))
+        with self.assertRaises(ValueError):
+            aggregation_weights(Z, [100] * 4, [1, -1, 1, 1, 1, 1], 0.1)
+        with self.assertRaises(ValueError):
+            aggregation_weights(Z, [100] * 4, [1] * 6, 0.1, signed=True, temperature=0.0)
+
+    def test_unsigned_path_unchanged_by_new_arguments(self):
+        rng = np.random.default_rng(15)
+        for _ in range(50):
+            Z, sizes, coef = random_case(rng)
+            a, _ = aggregation_weights(Z, sizes, coef, 0.1)
+            b, _ = aggregation_weights(Z, sizes, coef, 0.1, signed=False, temperature=7.0)
+            self.assertTrue(np.array_equal(a, b))
+
+
 if __name__ == "__main__":
     unittest.main()

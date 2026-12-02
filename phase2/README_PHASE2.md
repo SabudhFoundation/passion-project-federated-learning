@@ -17,9 +17,35 @@ python run_federated_local.py --head taylor    # same, Taylor KAN head
 python run_federated_local.py --head taylor --agg traffic   # traffic-aware aggregation
 python run_federated_local.py --head taylor --mode buffered  # async, aggregate every 2 updates
 python run_federated_local.py --head taylor --mode staleness --agg traffic   # async + discount
+python run_federated_local.py --head taylor --agg fedprox --prox-mu 0.01       # baselines
+python run_federated_local.py --head taylor --agg fedyogi
+python run_federated_local.py --head taylor --agg fednova
+python run_federated_local.py --head taylor --agg traffic --agg-signed --agg-coef=-0.5,1,0.2,0,-1,0.3
 
-python -m unittest discover -s tests -v        # aggregation tests (numpy only)
+# all 9 LargeST districts (two data folders), neighbour-list GAT, capped rounds
+python run_federated_local.py --data data_real,data_hold --resample 3 --gat neighbors     --head taylor --taylor-order 1 --max-train-batches 200
+
+python -m unittest discover -s tests -v        # aggregation tests (FedProx and GAT tests need torch)
 ```
+
+Baseline flags: `--agg fedprox` with `--prox-mu` (default 0.01); `--agg fedyogi` with
+`--server-lr` (default 1e-2), `--beta1` (0.9), `--beta2` (0.99), `--tau` (1e-3);
+`--agg fednova` (no flags). FedYogi and FedNova are synchronous server rules and
+need `--mode sync`. FedProx also works with the async modes (its proximal term
+anchors on the global the client pulled). See "Baselines" below.
+
+Signed traffic flags: `--agg-signed` lets the `--agg-coef` values be negative and
+maps scores to weights with a softmax (temperature `--agg-temp`, default 1.0);
+`--agg-floor` still applies. Write negative coefficients as `--agg-coef=-0.5,...`
+with `=`, otherwise argparse takes the leading `-` for a new flag.
+
+Data flags: `--data` takes one folder or several comma-separated ones; every
+`district_*` folder in them becomes a client, sorted by name (a district found in
+two folders is an error). `--max-train-batches` (same as `--max-batches`) caps the
+train batches per client per local epoch, so a round stays bounded. `--gat
+neighbors` runs the same graph attention over a neighbour list instead of a dense
+N x N matrix; it is needed for the big districts (see "9 districts" below). The
+default `--gat dense` keeps earlier results reproducible.
 
 Async flags (`--mode buffered` or `staleness`, see "Async aggregation" below):
 `--buffer-size` (default 2), `--staleness-alpha` (default 0.5, staleness mode only),
@@ -47,13 +73,17 @@ src/
     server_app.py     Flower server (FedAvg or buffered async)
     strategy_buffered_async.py   buffered/staleness aggregation, async event loop
     sim_intermittency.py         dropout experiment, simulated client delays
-    traffic_aggregation.py       traffic-aware aggregation weights
+    traffic_aggregation.py       traffic-aware aggregation weights (also signed)
+    baselines.py                 FedProx, FedYogi, FedNova, shared local training loop
   data/
     windowing.py      windows, split, scaler
-    district_data.py  load per-district NPZ, build loaders
+    district_data.py  load per-district NPZ (streamed), build loaders
 tests/test_traffic_aggregation.py
 tests/test_async_aggregation.py
+tests/test_baselines.py
 scripts/make_synthetic_districts.py
+ccdb/             Alliance (nibi) setup, sbatch jobs, summarize.py, README
+colab_week3_aggregators.ipynb   week 3: baselines vs traffic-aware vs signed
 demo_taylor_kan.py
 run_federated_local.py
 verify_data_pipeline.py
@@ -163,6 +193,65 @@ with the same Eq. 13 normalisation. Everything else is unchanged: normalise to s
 $\Psi$) is the same for every client, its normalised value is 0 for all, so the
 term adds the same constant $\beta$ (or $\eta$) to every client.
 
+**Signed variant (`--agg-signed`, our addition, agreed with the supervisor).**
+In Eq. 14 every coefficient is non-negative, so a metric can only raise a
+client's weight. Penalize-instability flips two metrics by hand. The signed
+variant drops the sign constraint instead and lets the data (the validation
+search) decide the direction of every metric:
+
+$$
+\omega_k = \alpha\,\tilde V_k + \beta\,\tilde\sigma_k + \gamma\,\tilde\mu_k
+         + \delta\,\tilde R_k + \epsilon\,\tilde\Phi_k + \eta\,\tilde\Psi_k,
+\qquad \alpha, \beta, \gamma, \delta, \epsilon, \eta \in \mathbb{R}
+$$
+
+with the same Eq. 13 normalisation, so $\tilde z_{k,j} \in [0, 1]$. A negative
+coefficient means a higher value of that metric *lowers* the weight. Since
+$\omega_k$ can now be negative (or sum to 0), dividing by $\sum_u \omega_u$ no
+longer gives weights. Instead the scores go through a softmax over clients with
+temperature $T$ = `--agg-temp` (default 1), tilted by the FedAvg weights
+$p_k = n_k / \sum_u n_u$:
+
+$$
+\bar\omega_k = \frac{p_k \exp(\omega_k / T)}{\sum_{u=1}^{K} p_u \exp(\omega_u / T)}
+            = \operatorname{softmax}_k\!\left(\frac{\omega_k}{T} + \log p_k\right)
+$$
+
+The floor and Eq. 15 then apply unchanged: $\hat\omega_k = (1 - f)\,\bar\omega_k + f\,p_k$.
+
+Properties (all checked in `tests/test_traffic_aggregation.py`, class
+`TestSignedAggregation`):
+
+- All coefficients 0 gives $\omega_k = 0$, so $\bar\omega_k = p_k$ and
+  $\hat\omega_k = p_k$: exactly FedAvg. That is why the softmax is tilted by
+  $p_k$. With equal client sizes (our districts all have the same number of
+  windows) $\log p_k$ is a constant and this is a plain softmax of $\omega_k / T$.
+- The log weights are linear in the coefficients:
+  $\log \bar\omega_a - \log \bar\omega_b = (\omega_a - \omega_b)/T + \log(p_a/p_b)$.
+  Flipping the sign of one coefficient therefore exactly reverses that metric's
+  contribution to every pairwise log ratio, and with only that coefficient
+  non-zero (and equal sizes) it reverses the ranking of the clients.
+- $\bar\omega_k > 0$ and $\sum_k \bar\omega_k = 1$, so $\sum_k \hat\omega_k = 1$
+  and $\hat\omega_k \ge f\,p_k$. Unlike the unsigned rule, no client can reach
+  weight 0 even without the floor, but the floor still bounds how small it gets
+  when coefficients are large or $T$ is small.
+- $T$ sets how sharp the weights are: $T \to \infty$ gives FedAvg, small $T$
+  puts almost all the non-floor weight on the top-scoring client. Since
+  $\tilde z \in [0, 1]$, the ratio between two clients' $\bar\omega$ is at most
+  $\exp(\sum_j |c_j| / T)$ times their FedAvg ratio.
+- The softmax is computed as $\exp(x - \max x)$, so it is stable for any
+  coefficient size.
+
+Async (`--mode buffered` / `staleness`) uses the same rule over the updates in
+the buffer, exactly like the unsigned weights (see "Async aggregation").
+`--agg-penalize-instability` can be combined with `--agg-signed`, but it is
+redundant: flipping $\tilde\sigma$ to $1 - \tilde\sigma$ only changes the sign
+of $\beta$'s effect and adds a constant, which the softmax ignores.
+
+The week 3 notebook picks the signed coefficients by a random search on the
+validation split: 6 sets drawn uniformly from $[-1.5, 1.5]^6$, 3 rounds, best
+val MAE.
+
 **Normalised weights (Algorithm 1, step 11).**
 
 $$
@@ -192,6 +281,97 @@ $$
 The paper recomputes the metrics every round. Our training splits don't change,
 so the metrics and weights are the same in every round. They are still logged
 each round.
+
+## Baselines (`--agg fedprox`, `fedyogi`, `fednova`)
+
+The standard baselines that Kaur, Sehra et al. compare against. Code:
+`src/federated/baselines.py`, tests: `tests/test_baselines.py`. Notation as
+above: global model $x^r$ at the start of round $r$, client $k$ trains it for
+$\tau_k$ local optimizer steps (AdamW, lr $10^{-3}$, as for FedAvg) and returns
+$w_k^{r+1}$; $p_k = n_k / \sum_u n_u$. Every client's step count is printed each
+round and saved as `rounds[i].local_steps`.
+
+### FedProx (`--agg fedprox`)
+
+Li et al., "Federated Optimization in Heterogeneous Networks", MLSys 2020. The
+client minimises its loss plus a proximal term that keeps it near the global
+model it started from:
+
+$$
+\min_w \; h_k(w; x^r) = F_k(w) + \frac{\mu}{2}\,\lVert w - x^r \rVert^2,
+\qquad \mu = \texttt{--prox-mu} \ (\text{default } 0.01)
+$$
+
+$F_k$ is the usual Huber loss on the client's batches, and the norm runs over
+every trainable parameter. The gradient of the extra term is
+$\mu (w - x^r)$. The server then aggregates exactly like FedAvg,
+$x^{r+1} = \sum_k p_k w_k^{r+1}$. With $\mu = 0$ it is FedAvg; the test checks
+this bit for bit against the FedAvg local loop (the term is still computed, it
+is just multiplied by 0).
+
+### FedYogi (`--agg fedyogi`)
+
+Reddi et al., "Adaptive Federated Optimization", ICLR 2021, Algorithm 2. The
+server treats the averaged client change as a pseudo-gradient and applies the
+Yogi optimizer to it, coordinate by coordinate:
+
+$$
+\Delta^r = \sum_k p_k \left(w_k^{r+1} - x^r\right)
+$$
+
+$$
+m^r = \beta_1 m^{r-1} + (1 - \beta_1)\,\Delta^r, \qquad
+v^r = v^{r-1} - (1 - \beta_2)\,(\Delta^r)^2 \operatorname{sign}\!\left(v^{r-1} - (\Delta^r)^2\right)
+$$
+
+$$
+x^{r+1} = x^r + \eta\,\frac{m^r}{\sqrt{v^r} + \tau}
+$$
+
+with $m^{-1} = 0$ and $v^{-1} = \tau^2$ (Algorithm 2 asks for
+$v^{-1} \ge \tau^2$). Unlike Adam, $v$ moves *additively* towards $\Delta^2$, so
+it can't collapse quickly after a few small updates. Defaults: $\beta_1 = 0.9$
+and $\beta_2 = 0.99$ are fixed in the paper (Sec. 5). $\tau = 10^{-3}$ is the
+value of their Fig. 2, which they say works almost as well as all the others.
+The paper grid-searches $\eta$ per task and gives no single default; $10^{-2}$
+is the most common best value for FedYogi in their Table 8, so `--server-lr`
+defaults to it. The paper averages $\Delta$ uniformly over the sampled clients;
+we use $p_k$, which is the same when the clients are equal in size (ours are).
+The test checks one step on a toy example against hand-computed numbers.
+
+Because $m/(\sqrt v + \tau)$ is roughly $\pm 1$ for coordinates with a steady
+sign, each parameter moves by about $\eta$ per round. With $\eta = 10^{-2}$ and
+only 5 rounds, FedYogi can therefore move much less than FedAvg, which applies
+the full client change. That is part of the method as specified, not a bug; a
+fair comparison over few rounds would tune $\eta$ on the validation split.
+
+### FedNova (`--agg fednova`)
+
+Wang et al., "Tackling the Objective Inconsistency Problem in Heterogeneous
+Federated Optimization", NeurIPS 2020. Clients that take more local steps move
+further, and FedAvg then biases the global model towards their objectives.
+FedNova divides each client's change by its step count before averaging:
+
+$$
+d_k = \frac{x^r - w_k^{r+1}}{\tau_k}, \qquad
+\tau_{\text{eff}} = \sum_k p_k \tau_k, \qquad
+x^{r+1} = x^r - \tau_{\text{eff}} \sum_k p_k\, d_k
+$$
+
+This is the plain-SGD form, where the normalising vector $a_k$ is all ones and
+$\lVert a_k \rVert_1 = \tau_k$. Our clients use AdamW, which has no exact
+$a_k$, so this is the standard approximation.
+
+**With equal local steps it reduces to FedAvg:** if $\tau_k = \tau$ for every
+$k$, then $\tau_{\text{eff}} = \tau$ and
+$x^{r+1} = x^r - \sum_k p_k (x^r - w_k^{r+1}) = \sum_k p_k w_k^{r+1}$. Every
+LargeST district covers the same period, so every client has the same number of
+training windows and therefore the same $\tau_k$ (also when
+`--max-train-batches` caps it). FedNova should match FedAvg up to float rounding
+on our data, and the logged `local_steps` show why. It only differs when step
+counts differ, for example with unequal data or a different batch size per
+client. The test checks the equal-steps case against FedAvg, and an
+unequal-steps case against the formula.
 
 ## Async aggregation (`--mode buffered`, `--mode staleness`)
 
@@ -313,3 +493,63 @@ $\hat p_i$ (traffic runs add the pre-floor traffic weights and the normalised
 metrics). Also `aggregations`, `mean_staleness`, `max_staleness`,
 `updates_per_client`, `weight_share_per_client` and `client_base_time`. Sync runs
 have a short `async` entry with zero staleness and $R$ aggregations.
+
+## 9 districts (`--data data_real,data_hold`)
+
+`--data` takes several comma-separated folders, so all 9 LargeST districts (3,
+4, 5, 6, 7, 8, 10, 11, 12) can be clients:
+
+```bash
+python run_federated_local.py --data data_real,data_hold --resample 3 --gat neighbors \
+    --head taylor --taylor-order 1 --kan-hidden 64 --agg fedavg
+```
+
+Clients are every `district_*` folder found, sorted by name (one folder gives
+the same order as before). A district that appears in two folders is an error.
+
+**Host memory.** At 5-min resolution the 9 flow tensors are 21.7 GB as float32
+(district 4 alone is 5.9 GB), and the old loader held each one in full plus a
+float32 copy. The loader now streams each `.npz`: it decompresses whole
+resample blocks a chunk at a time and writes the resampled rows straight into
+the output, so the full-resolution tensor never exists in memory. The result is
+bit-identical to the old `resample_tensor(np.load(...))` path (checked on
+districts 5 and the synthetic data at `--resample` 1 and 3). The lazy windows
+then hold one view of each tensor (`np.asarray` instead of `astype`, so no
+copy). With `--resample 3` the 9 tensors take 6.9 GB.
+
+Measured on all 9 districts (Windows laptop, 16 GB, CPU, `--resample 3
+--gat neighbors --agg traffic --agg-signed`, 1 round of 2 batches of 8). The
+runner prints these and saves them under `memory` in the `--out` JSON:
+
+| point | peak working set (RSS) | peak committed |
+|---|---|---|
+| after loading the 9 districts | 6,845 MB | 8,609 MB |
+| after the traffic-aware client metrics | 6,912 MB | 8,755 MB |
+| whole run (incl. training on CPU) | 6,912 MB | 9,592 MB |
+
+All are under 12 GB. Committed memory is the conservative number: it also
+counts memory that was reserved but never touched, and chunk buffers that are
+freed straight after use. On Linux (Colab, the cluster) the runner reports
+`ru_maxrss`, which corresponds to the first column. On a GPU the activations
+live in GPU memory, so host memory stays near the after-loading figure.
+
+**GPU memory (`--gat neighbors`).** The dense GAT builds attention tensors of
+shape (batch x lookback, N, N): about 17 GB each for district 4 (N = 2352) at
+batch 64, with several kept for backward, which does not fit even an 80 GB GPU.
+`--gat neighbors` computes the same masked softmax over each node's neighbour
+list (N x D with D the max degree, 18 for district 4), so the big tensors are
+(batch x lookback, N, D, F), about 4 GB there. Forward and gradients match the
+dense layer to float rounding (`TestNeighborGAT`). Dropout on the attention
+draws a different random mask, so runs aren't bit-identical to `--gat dense`
+for the same seed. Dense stays the default, so the 4-district week 1 and 2
+results reproduce exactly.
+
+**Bounding a round.** One local epoch at 15-min resolution is 24,512 windows,
+about 383 batches of 64 per district. `--max-train-batches` (same as
+`--max-batches`) caps the batches per client per local epoch.
+`ccdb/README.md` shows how to time one round on the cluster before choosing a
+cap. Use the same cap for every aggregation in a comparison.
+
+Loading the 9 districts took 7.5 minutes on the laptop the first time and 84 s
+once the files were in the OS cache. The time is mostly zlib decompression of
+the `.npz` files.

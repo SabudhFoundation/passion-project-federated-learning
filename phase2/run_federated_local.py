@@ -1,5 +1,5 @@
-"""Run FedAvg (or traffic-aware aggregation) across districts and compare the FC,
-B-spline KAN and Taylor KAN heads."""
+"""Run federated training across districts with FedAvg, FedProx, FedYogi, FedNova or
+traffic-aware aggregation, with the FC, B-spline KAN or Taylor KAN head."""
 
 from __future__ import annotations
 
@@ -11,6 +11,15 @@ from pathlib import Path
 
 import numpy as np
 
+from src.federated.baselines import (
+    YOGI_BETA1,
+    YOGI_BETA2,
+    YOGI_SERVER_LR,
+    YOGI_TAU,
+    FedYogiServer,
+    fednova_aggregate,
+    local_train,
+)
 from src.federated.sim_intermittency import ClientDelays
 from src.federated.strategy_buffered_async import (
     BUFFERED,
@@ -30,7 +39,9 @@ from src.federated.traffic_aggregation import (
 
 def get_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--data", default="data_synth", help="folder of district_* subfolders")
+    p.add_argument("--data", default="data_synth",
+                   help="folder of district_* subfolders, or several comma-separated "
+                        "folders (e.g. data_real,data_hold for all 9 districts)")
     p.add_argument("--head", choices=["fc", "taylor", "bspline"], default="fc")
     p.add_argument("--rounds", type=int, default=15)
     p.add_argument("--local-epochs", type=int, default=1)
@@ -48,16 +59,37 @@ def get_args():
     p.add_argument("--out", default="", help="optional path to save round results as json")
     p.add_argument("--resample", type=int, default=1,
                    help="merge every k steps (3 = 15-min data, like Phase 1)")
-    p.add_argument("--max-batches", type=int, default=0,
-                   help="cap train batches per client per epoch (0 = all)")
+    p.add_argument("--max-batches", "--max-train-batches", dest="max_batches", type=int, default=0,
+                   help="cap train batches per client per epoch (0 = all); bounds the "
+                        "length of a round when there are many or large districts")
     p.add_argument("--max-val-batches", type=int, default=0,
                    help="cap val batches per client when scoring (0 = all)")
-    p.add_argument("--agg", choices=["fedavg", "traffic"], default="fedavg",
-                   help="fedavg = weight by training examples; traffic = Kaur et al. 2026 "
-                        "traffic-aware weights (see README_PHASE2.md)")
+    p.add_argument("--agg", choices=["fedavg", "fedprox", "fedyogi", "fednova", "traffic"],
+                   default="fedavg",
+                   help="fedavg = weight by training examples; fedprox = FedAvg + proximal "
+                        "local loss; fedyogi = server Yogi step on the averaged update; "
+                        "fednova = updates normalised by local steps; traffic = Kaur et al. "
+                        "2026 traffic-aware weights (see README_PHASE2.md)")
+    p.add_argument("--prox-mu", type=float, default=0.01,
+                   help="fedprox only: local loss + (mu/2) ||w - w_global||^2")
+    p.add_argument("--server-lr", type=float, default=YOGI_SERVER_LR,
+                   help="fedyogi only: server learning rate eta")
+    p.add_argument("--beta1", type=float, default=YOGI_BETA1, help="fedyogi only")
+    p.add_argument("--beta2", type=float, default=YOGI_BETA2, help="fedyogi only")
+    p.add_argument("--tau", type=float, default=YOGI_TAU,
+                   help="fedyogi only: adaptivity tau (v starts at tau^2)")
+    p.add_argument("--gat", choices=["dense", "neighbors"], default="dense",
+                   help="GAT layer: dense (B,N,N) attention, or the same attention over a "
+                        "neighbour list (needed for the large districts 4, 7, 8, 11, 12)")
     p.add_argument("--agg-coef", type=parse_coef, default=[1.0] * 6,
                    help="traffic agg only: alpha,beta,gamma,delta,epsilon,eta of Eq. 14, "
-                        "paired with V,sigma,mu,R,Phi,Psi")
+                        "paired with V,sigma,mu,R,Phi,Psi. Negative values need --agg-signed "
+                        "and the --agg-coef=... form")
+    p.add_argument("--agg-signed", action="store_true",
+                   help="traffic agg only: allow negative coefficients and map scores to "
+                        "weights with a FedAvg-tilted softmax instead of dividing by the sum")
+    p.add_argument("--agg-temp", type=float, default=1.0,
+                   help="traffic agg with --agg-signed: softmax temperature (> 0)")
     p.add_argument("--agg-floor", type=float, default=0.1,
                    help="traffic agg only: final weight = (1-floor)*traffic + floor*fedavg")
     p.add_argument("--agg-penalize-instability", action="store_true",
@@ -81,6 +113,14 @@ def get_args():
         p.error("--buffer-size must be >= 1")
     if args.staleness_alpha < 0:
         p.error("--staleness-alpha must be >= 0")
+    if any(c < 0 for c in args.agg_coef) and not args.agg_signed:
+        p.error("negative --agg-coef values need --agg-signed")
+    if args.agg_temp <= 0:
+        p.error("--agg-temp must be > 0")
+    if args.prox_mu < 0:
+        p.error("--prox-mu must be >= 0")
+    if args.agg in ("fedyogi", "fednova") and args.mode != SYNC:
+        p.error(f"--agg {args.agg} is a synchronous server rule; use --mode sync")
     return args
 
 def run_async_training(args, Z, global_sd, train_local, n_clients, set_state, global_model,
@@ -109,7 +149,8 @@ def run_async_training(args, Z, global_sd, train_local, n_clients, set_state, gl
         # Same weights as sync traffic, computed over the updates in the buffer, with
         # R_k replaced by each update's staleness, so fresher updates score higher.
         weight_fn = async_weight_fn(Z, args.agg_coef, args.agg_floor,
-                                    penalize_instability=args.agg_penalize_instability)
+                                    penalize_instability=args.agg_penalize_instability,
+                                    signed=args.agg_signed, temperature=args.agg_temp)
 
     delays = ClientDelays(n_clients, seed=args.seed, spread=args.delay_spread,
                           jitter=args.delay_jitter)
@@ -125,7 +166,7 @@ def run_async_training(args, Z, global_sd, train_local, n_clients, set_state, gl
 
     def train(c, params):
         nonlocal trained
-        state, n = train_local(c, to_state(params))
+        state, n, _steps = train_local(c, to_state(params))
         trained += 1
         print(f"  update {trained}/{total}: client {c + 1}/{n_clients} trained from v{agg.version}",
               flush=True)
@@ -195,8 +236,14 @@ def main():
     import torch
     import torch.nn as nn
 
-    from src.data.district_data import build_torch_partitions, prepare_all_districts
-    from src.models.stgnn import STGNN
+    from src.data.district_data import (
+        build_torch_partitions,
+        find_district_dirs,
+        format_memory,
+        peak_memory_mb,
+        prepare_all_districts,
+    )
+    from src.models.stgnn import STGNN, neighbor_list
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -209,16 +256,32 @@ def main():
     else:
         device = torch.device(args.device)
 
-    dirs = sorted(str(p) for p in Path(args.data).glob("district_*"))
-    if not dirs:
-        raise SystemExit(f"no district_* folders under {args.data} "
-                         f"(run scripts/make_synthetic_districts.py first)")
+    try:
+        dirs = find_district_dirs(args.data)
+    except (FileNotFoundError, ValueError) as e:
+        raise SystemExit(f"{e} (run scripts/make_synthetic_districts.py for synthetic data)")
 
+    t_load = time.time()
     clients_np = prepare_all_districts(dirs, lazy=True, resample=args.resample)  # lazy keeps memory flat on real data
     partitions, adjacencies, test_loaders = build_torch_partitions(
         clients_np, args.batch_size, with_test=True)
-    adjacencies = [(m.to(device), n.to(device)) for m, n in adjacencies]
+    if args.gat == "neighbors":
+        adjacencies = [(tuple(t.to(device) for t in neighbor_list(m)), n.to(device))
+                       for m, n in adjacencies]
+    else:
+        adjacencies = [(m.to(device), n.to(device)) for m, n in adjacencies]
     n_features = clients_np[0]["n_features"]
+
+    def tensor_mb(lw):
+        t = lw.tensor if lw.tensor.base is None else lw.tensor.base
+        return t.nbytes / 2 ** 20
+
+    memory = {"after_load": peak_memory_mb(),
+              "district_tensors_mb": sum(tensor_mb(c["train"]) for c in clients_np)}
+    print(f"loaded {len(dirs)} districts in {time.time() - t_load:.0f} s: "
+          + ", ".join(f"{c['name']} (N={c['n_nodes']})" for c in clients_np))
+    print(f"peak RSS after loading: {format_memory(memory['after_load'])} | "
+          f"district tensors: {memory['district_tensors_mb']:.0f} MB", flush=True)
 
     # One global model. Head-independent params are what FedAvg averages.
     def new_model():
@@ -238,8 +301,9 @@ def main():
           f"|  total params: {global_model.n_params():,}")
     print(f"Clients: {len(partitions)}  |  rounds: {args.rounds}  |  "
           f"resample: {args.resample}  |  batch: {args.batch_size}  |  device: {device}  |  "
-          f"agg: {args.agg}{' (penalize instability)' if args.agg_penalize_instability else ''}  |  "
-          f"mode: {args.mode}\n")
+          f"agg: {args.agg}{' (penalize instability)' if args.agg_penalize_instability else ''}"
+          f"{f' (signed, T={args.agg_temp})' if args.agg == 'traffic' and args.agg_signed else ''}  |  "
+          f"mode: {args.mode}  |  gat: {args.gat}\n")
 
     # Traffic-aware agg: client metrics from the training split only. The training
     # data is fixed, so the metrics (and weights) are the same every round.
@@ -249,6 +313,8 @@ def main():
         Z = metric_matrix(raw)
         agg_info.update({"coef": args.agg_coef, "floor": args.agg_floor,
                          "penalize_instability": args.agg_penalize_instability,
+                         "signed": args.agg_signed,
+                         "temperature": args.agg_temp if args.agg_signed else None,
                          "metric_names": list(METRICS), "metrics": Z.tolist()})
         if args.mode != SYNC:
             # async: R is replaced per update by its staleness (see run_async_training)
@@ -257,6 +323,12 @@ def main():
         for c, row in zip(clients_np, Z):
             print(f"  {c['name']:30}" + "  ".join(f"{v:9.3f}" for v in row))
         print()
+    elif args.agg == "fedprox":
+        agg_info["prox_mu"] = args.prox_mu
+    elif args.agg == "fedyogi":
+        agg_info.update({"server_lr": args.server_lr, "beta1": args.beta1,
+                         "beta2": args.beta2, "tau": args.tau})
+    memory["after_metrics"] = peak_memory_mb()
 
     def get_state(m):
         return {k: v.detach().clone() for k, v in m.state_dict().items()}
@@ -333,28 +405,23 @@ def main():
                     prm.copy_(torch.round(prm / scale).clamp(-127, 127) * scale)
         return q
 
+    crit = nn.HuberLoss()
+
     def train_local(ci, start_sd):
-        """Local training on client ci from start_sd. Returns (state dict, train examples)."""
+        """Local training on client ci from start_sd.
+        Returns (state dict, train examples, local optimizer steps)."""
         train_loader = partitions[ci][0]
         model = new_model()
         set_state(model, start_sd)
         adj_mask, adj_norm = adjacencies[ci]
 
-        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
-        crit = nn.HuberLoss()
-        model.train()
-        for _ in range(args.local_epochs):
-            for bi, (xb, yb) in enumerate(train_loader):
-                if args.max_batches and bi >= args.max_batches:
-                    break
-                xb = xb.to(device)
-                yb = yb.to(device)
-                opt.zero_grad()
-                loss = crit(model(xb, adj_mask, adj_norm), yb)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt.step()
-        return get_state(model), len(train_loader.dataset)
+        def loss_fn(m, xb, yb):
+            return crit(m(xb.to(device), adj_mask, adj_norm), yb.to(device))
+
+        steps = local_train(model, train_loader, loss_fn, epochs=args.local_epochs,
+                            max_batches=args.max_batches,
+                            prox_mu=args.prox_mu if args.agg == "fedprox" else None)
+        return get_state(model), len(train_loader.dataset), steps
 
     global_sd = get_state(global_model)
     history = []
@@ -377,40 +444,73 @@ def main():
             args, Z if args.agg == "traffic" else None, global_sd, train_local,
             len(partitions), set_state, global_model, log_round, device)
 
+    keys = list(global_sd)
+
+    def sd_to_numpy(sd):
+        return [sd[k].detach().cpu().double().numpy() for k in keys]
+
+    def numpy_to_sd(arrs):
+        return {k: torch.from_numpy(np.asarray(a)).to(device=device, dtype=global_sd[k].dtype)
+                for k, a in zip(keys, arrs)}
+
+    yogi = None
+    if args.agg == "fedyogi":
+        yogi = FedYogiServer(args.server_lr, args.beta1, args.beta2, args.tau)
+
     sync_rounds = args.rounds if args.mode == SYNC else 0
     for rnd in range(1, sync_rounds + 1):
-        local_states, sizes = [], []
+        local_states, sizes, steps = [], [], []
 
         for ci in range(len(partitions)):
-            state, n = train_local(ci, deepcopy(global_sd))
-            print(f"  round {rnd} client {ci + 1}/{len(partitions)} done", flush=True)
+            state, n, st = train_local(ci, deepcopy(global_sd))
+            print(f"  round {rnd} client {ci + 1}/{len(partitions)} done ({st} local steps)",
+                  flush=True)
             local_states.append(state)
             sizes.append(n)
+            steps.append(st)
 
-        # FedAvg: example-weighted average of client weights.
+        # FedAvg / FedProx: example-weighted average of client weights.
         # Traffic: same weighted average, with weights from the traffic metrics.
+        # FedYogi, FedNova: FedAvg weights, different server rule (baselines.py).
         sizes = np.array(sizes, dtype=float)
+        extra = {"local_steps": steps}
         if args.agg == "traffic":
             w, parts = aggregation_weights(Z, sizes, args.agg_coef, args.agg_floor,
-                                           penalize_instability=args.agg_penalize_instability)
+                                           penalize_instability=args.agg_penalize_instability,
+                                           signed=args.agg_signed, temperature=args.agg_temp)
             agg_info.update({"normalized": parts["normalized"].tolist(),
+                             "score": parts["score"].tolist(),
                              "traffic_weights": parts["traffic"].tolist(),
                              "fedavg_weights": parts["fedavg"].tolist()})
         else:
             w = sizes / sizes.sum()
-        print(f"  round {rnd} agg weights: " + " ".join(f"{x:.3f}" for x in w), flush=True)
-        new_sd = {}
-        for k in global_sd:
-            stacked = torch.stack([ls[k].float() for ls in local_states], dim=0)
-            shape = [-1] + [1] * (stacked.dim() - 1)
-            weights = torch.tensor(w, dtype=torch.float32, device=stacked.device).reshape(shape)
-            new_sd[k] = (stacked * weights).sum(0)
-            new_sd[k] = new_sd[k].to(global_sd[k].dtype)
+        print(f"  round {rnd} agg weights: " + " ".join(f"{x:.3f}" for x in w)
+              + " | local steps: " + " ".join(str(x) for x in steps), flush=True)
+
+        if args.agg in ("fedyogi", "fednova"):
+            x = sd_to_numpy(global_sd)
+            local_np = [sd_to_numpy(ls) for ls in local_states]
+            if args.agg == "fedyogi":
+                new = yogi.step(x, local_np, w)
+            else:
+                new, tau_eff = fednova_aggregate(x, local_np, w, steps)
+                extra["tau_eff"] = tau_eff
+                print(f"  round {rnd} fednova: tau_eff {tau_eff:.2f}", flush=True)
+            new_sd = numpy_to_sd(new)
+        else:
+            new_sd = {}
+            for k in global_sd:
+                stacked = torch.stack([ls[k].float() for ls in local_states], dim=0)
+                shape = [-1] + [1] * (stacked.dim() - 1)
+                weights = torch.tensor(w, dtype=torch.float32, device=stacked.device).reshape(shape)
+                new_sd[k] = (stacked * weights).sum(0)
+                new_sd[k] = new_sd[k].to(global_sd[k].dtype)
         global_sd = new_sd
         set_state(global_model, global_sd)
 
         # Evaluate the new global model on each client's val split.
-        log_round(rnd, {"agg_weights": [float(x) for x in w]})
+        extra["agg_weights"] = [float(x) for x in w]
+        log_round(rnd, extra)
 
     if args.mode == SYNC:
         n_up = args.rounds * len(partitions)
@@ -435,6 +535,10 @@ def main():
         print(f"  {c['name']:14} | MAE {c['mae']:.3f} | RMSE {c['rmse']:.3f} | "
               f"MAPE {c['mape']:.2f}% | R2 {c['r2']:+.3f}")
 
+    memory["end"] = peak_memory_mb()
+    print(f"peak RSS: {format_memory(memory['after_load'])} after loading, "
+          f"{format_memory(memory['end'])} over the whole run")
+
     # Communication: every client uploads the whole model each round.
     n_total = global_model.n_params()
     n_head = global_model.head_params()
@@ -455,6 +559,7 @@ def main():
             json.dump({"args": vars(args), "clients": [c["name"] for c in clients_np],
                        "head_params": n_head, "total_params": n_total,
                        "comm": comm, "agg": agg_info, "async": async_info, "rounds": history,
+                       "memory": memory,
                        "final": {"split": args.eval_split, "fp32": final, "int8_head": final_int8}},
                       f, indent=2)
         print(f"saved results to {args.out}")
