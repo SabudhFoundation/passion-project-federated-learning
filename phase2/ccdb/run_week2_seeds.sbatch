@@ -1,23 +1,24 @@
 #!/bin/bash
 #SBATCH --job-name=fedkan_w2seeds
-#SBATCH --array=0-11
+#SBATCH --array=0-17
 #SBATCH --gpus-per-node=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=3:00:00
 #
-# Finishes week 2 (colab_week2_aggregator.ipynb) on the cluster: 4 districts
+# Week 2 (colab_week2_aggregator.ipynb) on the cluster: 4 districts
 # (data_real: 3, 5, 6, 10), 15-min data, 5 rounds, test split,
 #   heads  taylor_o1_h64, fc_h64
 #   aggs   fedavg, traffic, traffic_penalize
-#   seeds  1, 2
-# = 12 tasks. Task i: seed 1 + i / 6, head (i / 3) % 2, agg i % 3.
+#   seeds  0, 1, 2
+# = 18 tasks. Task i: seed i / 6, head (i / 3) % 2, agg i % 3.
 # Same flags and file names as the notebook, so the results drop straight into
 # results_week2. A task whose result file already exists in
-# $SCRATCH/fedkan/results_week2 exits without running.
+# $SCRATCH/fedkan/results_week2 exits without running, so seed-0 files copied
+# from Drive (the Colab runs) are kept and not rerun.
 #
 # Needs $SCRATCH/fedkan/results_week2/best_coef.json (the coefficients the week 2
-# notebook picked on the validation split); copy the Drive folder up first.
+# notebook picked on the validation split); submit_all.sh writes it.
 #
 # Submit from phase2/ with CCDB_ACCOUNT set (the script submits itself with
 # --account=$CCDB_ACCOUNT, since #SBATCH lines cannot read environment variables):
@@ -55,7 +56,7 @@ declare -A HEAD_FLAGS=(
 AGGS=(fedavg traffic traffic_penalize)
 
 i=$SLURM_ARRAY_TASK_ID
-SEED=$(( 1 + i / 6 ))
+SEED=$(( i / 6 ))
 HEAD=${HEADS[$(( (i / 3) % 2 ))]}
 AGG=${AGGS[$(( i % 3 ))]}
 NAME="${HEAD}_${AGG}_s${SEED}"
@@ -71,7 +72,7 @@ source "$VENV/bin/activate"
 AGG_FLAGS=(--agg fedavg)
 if [ "$AGG" != fedavg ]; then
     if [ ! -f "$COEF_JSON" ]; then
-        echo "missing $COEF_JSON (copy results_week2 from Drive, see ccdb/README.md)" >&2
+        echo "missing $COEF_JSON (submit_all.sh writes it, see ccdb/README.md)" >&2
         exit 1
     fi
     COEF=$(python -c "import json,sys; print(json.load(open(sys.argv[1]))['coef'])" "$COEF_JSON")

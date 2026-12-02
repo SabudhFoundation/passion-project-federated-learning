@@ -1,135 +1,152 @@
 # Running on the Alliance cluster (nibi)
 
-Two array jobs:
+The whole experiment runs on nibi from one command, `bash ccdb/submit_all.sh`;
+nothing depends on Colab or Drive. It submits five jobs chained with Slurm
+dependencies:
 
-| file | what | tasks |
-|---|---|---|
-| `run_week2_seeds.sbatch` | the rest of week 2: 4 districts, heads `taylor_o1_h64` and `fc_h64`, aggs `fedavg` / `traffic` / `traffic_penalize`, seeds 1 and 2 | 12, results in `$SCRATCH/fedkan/results_week2` |
-| `run_9districts.sbatch` | week 3 on all 9 districts: 7 aggs x seeds 0, 1, 2 (sync), plus buffered and staleness async for `fedavg` and `traffic_signed` at seed 0 | 25, results in `$SCRATCH/fedkan/results_9d` |
+| order | job | file | what | tasks | results |
+|---|---|---|---|---|---|
+| 1 | `fedkan_search` | `run_signed_search.sbatch` | signed coefficient search for `traffic_signed`: 6 random sets in [-1.5, 1.5] (`np.random.default_rng(0)`, as in the week 3 notebook), 4 districts, `taylor_o1_h64`, seed 0, 3 rounds, **val** split | 6 GPU | `$SCRATCH/fedkan/results_week3/coef_search/s<i>.json` |
+| 2 | `fedkan_pick` | `pick_signed.py` (in `submit_all.sh`) | lowest val MAE -> `best_signed_coef.json`, table -> `search.txt`; starts when all 6 search tasks succeeded | 1 CPU | `$SCRATCH/fedkan/results_week3/` |
+| 3 | `fedkan_w3` | `run_week3_4d.sbatch` | week 3 on 4 districts: 7 aggs (`fedavg fedprox fedyogi fednova traffic traffic_penalize traffic_signed`) x seeds 0, 1, 2, `taylor_o1_h64`, 5 rounds, test split | 21 GPU | `$SCRATCH/fedkan/results_week3` |
+| 3 | `fedkan_9d` | `run_9districts.sbatch` | all 9 districts: the 7 aggs x seeds 0, 1, 2; buffered and staleness async for `fedavg` and `traffic_signed`; model baselines `fc_h64`, `bspline_h64` and `gru_fc_h64` (GRU only, no graph layers) for `fedavg` and `traffic_signed`, seed 0 | 31 GPU | `$SCRATCH/fedkan/results_9d` |
+| 3 | `fedkan_w2seeds` | `run_week2_seeds.sbatch` | week 2 on 4 districts: heads `taylor_o1_h64`, `fc_h64` x aggs `fedavg traffic traffic_penalize` x seeds 0, 1, 2 | 18 GPU | `$SCRATCH/fedkan/results_week2` |
 
-Each task is one run on one GPU (`--gpus-per-node=1 --mem=32G --time=3:00:00`).
-A task whose result file already exists exits straight away, so resubmitting a
-job only reruns what is missing. Results are written to a temporary file and
-renamed when the run finishes, so a killed task never leaves a file that looks
-finished. `summarize.py` turns a results folder into `summary.txt`.
+76 GPU tasks in all, plus the CPU pick. The three jobs in step 3 start once the
+pick has succeeded (`afterok`) and run side by side.
+
+Each GPU task is one run on one GPU (`--gpus-per-node=1 --mem=32G --time=3:00:00`).
+A task whose result file already exists exits straight away, so running
+`submit_all.sh` again only redoes what is missing. Results are written to a
+temporary file and renamed when the run finishes, so a killed task never leaves
+a file that looks finished. If a step fails, the jobs waiting on it are
+cancelled (`--kill-on-invalid-dep=yes`) instead of sitting in the queue; fix the
+cause and run `submit_all.sh` again.
+
+Coefficients: `traffic` and `traffic_penalize` use
+`results_week2/best_coef.json`, the week 2 pick on val
+(`0.992,0.478,0.157,0.123,1.239,1.378`, floor 0.1). `submit_all.sh` writes that
+file if it is not there. `traffic_signed` uses
+`results_week3/best_signed_coef.json`, which the pick job writes.
 
 `#SBATCH` lines can't read environment variables, so each `.sbatch` file
 submits itself: `bash ccdb/run_9districts.sbatch` calls
 `sbatch --account="$CCDB_ACCOUNT" ...` on its own file. Any extra arguments are
-passed on to `sbatch` (for example `--array=0`).
+passed on to `sbatch` (for example `--array=0`). Each file can still be
+submitted on its own this way.
 
-## What has to be on scratch first
+## End to end
 
-```
-~/scratch/fedkan/data_real/district_{3,5,6,10}/         (already there)
-~/scratch/fedkan/data_hold/district_{4,7,8,11,12}/      (already there)
-~/scratch/fedkan/results_week2/best_coef.json           week 2 coefficients (Drive), plus the finished seed-0 runs
-~/scratch/fedkan/results_week3/best_signed_coef.json    signed coefficients from colab_week3_aggregators.ipynb (Drive)
-```
+User `hagi1326`, account `def-sukhjit-ab`, cluster `nibi.alliancecan.ca`.
+Alliance uses multifactor authentication, so approve the push or enter the code
+whenever `ssh` or `scp` asks.
 
-`traffic` and `traffic_penalize` use `results_week2/best_coef.json`;
-`traffic_signed` uses `results_week3/best_signed_coef.json`, so run the week 3
-notebook's search first. A task whose coefficient file is missing stops with a
-message and the other tasks are unaffected.
+**1. Copy the code up** (PowerShell on your own machine):
 
-## Commands
-
-**1. On your own machine:** download `fedkan/results_week2` and
-`fedkan/results_week3` from Google Drive (into Downloads, say), then copy them up.
-From PowerShell in the folder that holds them:
-
-```bash
-scp -r results_week2 results_week3 hagi1326@nibi.alliancecan.ca:scratch/fedkan/
+```powershell
+scp C:\Users\ayuub\Downloads\fedkan\fedkan_code_v7.zip hagi1326@nibi.alliancecan.ca:
 ```
 
-**2. Log in** (Alliance uses multifactor authentication, so approve the push or
-enter the code when asked):
+The data is already on scratch:
+
+```
+~/scratch/fedkan/data_real/district_{3,5,6,10}/
+~/scratch/fedkan/data_hold/district_{4,7,8,11,12}/
+```
+
+**2. Log in and unzip into `~/fedkan`:**
 
 ```bash
 ssh hagi1326@nibi.alliancecan.ca
+mkdir -p ~/fedkan && unzip -o ~/fedkan_code_v7.zip -d ~/fedkan
+cd ~/fedkan/phase2
 ```
 
-**3. Clone the repo and set up the environment** (once). If the repository is
-private, use a GitHub personal access token as the password, or an SSH key and
-the `git@github.com:` URL.
+The zip holds `phase2/`, so the code lands in `~/fedkan/phase2`; `-o`
+overwrites an older version in place.
+
+**3. Set up the environment** (once; again only if the code needs new packages):
 
 ```bash
-cd ~
-git clone --branch phase2/flower-taylor-kan https://github.com/SabudhFoundation/passion-project-federated-learning.git fedkan
-cd ~/fedkan/phase2
 bash ccdb/setup.sh
 ```
 
 `setup.sh` loads `python/3.11`, creates `~/fedkan_env`, installs torch and numpy
 from the Alliance wheelhouse (`pip install --no-index`) and runs the unit tests.
-Later, to pick up new code: `cd ~/fedkan && git pull`.
+They should end with `OK`.
 
-**4. Check the inputs are in place:**
+**4. Submit everything:**
 
 ```bash
-ls ~/scratch/fedkan/data_real ~/scratch/fedkan/data_hold
-cat ~/scratch/fedkan/results_week2/best_coef.json ~/scratch/fedkan/results_week3/best_signed_coef.json
+export CCDB_ACCOUNT=def-sukhjit-ab
+bash ccdb/submit_all.sh
 ```
 
-**5. Time one 9-district round first** (optional but recommended; a separate
-output folder so this short run is never mistaken for a real result):
+It checks that the 9 district folders and `~/fedkan_env` exist, writes
+`results_week2/best_coef.json` if needed, and prints the five job IDs.
+
+Optional, before step 4: time one 9-district round. Use a separate output folder
+so this short run is never mistaken for a real result:
 
 ```bash
-cd ~/fedkan/phase2
-export CCDB_ACCOUNT=def-sukhjit-ab
 OUT=$SCRATCH/fedkan/timing ROUNDS=1 bash ccdb/run_9districts.sbatch --array=0
 ```
 
-When it finishes, the `round  1 | ... | X min` line in
-`~/scratch/fedkan/logs/fedkan_9d_<jobid>_0.out` gives the minutes per round. Five
-rounds plus loading (about 5-8 min for 9 districts) must fit in 3 hours. If they
-don't, cap the round with `MAX_TRAIN_BATCHES` (a full local epoch is about 383
-batches of 64 per district) and use the same cap for every task.
-
-**6. Submit both jobs:**
+This needs `results_week3/best_signed_coef.json` only for `traffic_signed` tasks,
+so task 0 (`fedavg`) runs without it. The `round  1 | ... | X min` line in
+`~/scratch/fedkan/logs/fedkan_9d_<jobid>_0.out` gives the minutes per round.
+Five rounds plus loading (about 5-8 min) must fit in 3 hours. If they don't,
+submit with a cap (a full local epoch is about 383 batches of 64 per district),
+which `submit_all.sh` passes on to the 9-district job:
 
 ```bash
-cd ~/fedkan/phase2
-export CCDB_ACCOUNT=def-sukhjit-ab
-bash ccdb/run_week2_seeds.sbatch
-bash ccdb/run_9districts.sbatch
-# with a cap, if step 5 said so:
-# MAX_TRAIN_BATCHES=200 bash ccdb/run_9districts.sbatch
+MAX_TRAIN_BATCHES=200 bash ccdb/submit_all.sh
 ```
 
-**7. Check on them:**
+**5. Check on them:**
 
 ```bash
-squeue -u hagi1326                       # pending (PD) and running (R) tasks
+squeue -u hagi1326                       # PD = pending (waiting on a dependency or the queue), R = running
 sacct -u hagi1326 -X --format=JobID%20,JobName,State,Elapsed,MaxRSS,ExitCode
 tail -f ~/scratch/fedkan/logs/fedkan_9d_<jobid>_<task>.out
-ls ~/scratch/fedkan/results_9d ~/scratch/fedkan/results_week2
+cat ~/scratch/fedkan/results_week3/search.txt     # once the pick has run
+ls ~/scratch/fedkan/results_week3 ~/scratch/fedkan/results_9d ~/scratch/fedkan/results_week2
 scancel <jobid>                          # cancel a whole array if needed
 ```
 
-A task that failed or timed out just has no result file. Fix the cause and
-resubmit the same command; finished tasks are skipped.
+A task that failed or timed out just has no result file. Fix the cause and run
+`bash ccdb/submit_all.sh` again; finished tasks are skipped.
 
-**8. Summaries** (on nibi, inside the environment):
+**6. Summaries** (on nibi, once everything has finished):
 
 ```bash
 cd ~/fedkan/phase2
 module load python/3.11 && source ~/fedkan_env/bin/activate
+python ccdb/summarize.py ~/scratch/fedkan/results_week3 --append ~/scratch/fedkan/results_week3/search.txt
 python ccdb/summarize.py ~/scratch/fedkan/results_9d
 python ccdb/summarize.py ~/scratch/fedkan/results_week2
 ```
 
 Each writes `summary.txt` into the folder: mean ± sample std over seeds,
 overall, per forecast step and per district (MAE, RMSE, MAPE, R2), plus
-aggregation weights, local step counts and async staleness. `summarize.py`
-needs only numpy, so it also runs on your own machine.
+aggregation weights, local step counts and async staleness. The week 3 summary
+ends with the signed search table. `summarize.py` needs only numpy, so it also
+runs on your own machine.
 
-**9. Copy the results back** (run on your own machine, not on nibi):
+**7. Copy the summaries back** (PowerShell on your own machine, not on nibi):
 
-```bash
-scp -r hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_9d .
-scp -r hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_week2 .
-scp -r hagi1326@nibi.alliancecan.ca:scratch/fedkan/logs .
+```powershell
+mkdir C:\Users\ayuub\Downloads\fedkan\results\results_week3, C:\Users\ayuub\Downloads\fedkan\results\results_9d, C:\Users\ayuub\Downloads\fedkan\results\results_week2 -Force
+scp hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_week3/summary.txt C:\Users\ayuub\Downloads\fedkan\results\results_week3\
+scp hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_9d/summary.txt C:\Users\ayuub\Downloads\fedkan\results\results_9d\
+scp hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_week2/summary.txt C:\Users\ayuub\Downloads\fedkan\results\results_week2\
+```
+
+Scratch is not backed up and old files are purged, so also keep the run files
+and logs:
+
+```powershell
+scp -r hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_week3 hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_9d hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_week2 hagi1326@nibi.alliancecan.ca:scratch/fedkan/logs C:\Users\ayuub\Downloads\fedkan\results\
 ```
 
 ## Settings and notes
@@ -138,16 +155,21 @@ scp -r hagi1326@nibi.alliancecan.ca:scratch/fedkan/logs .
   N x N attention tensors, about 17 GB each for district 4 (N = 2352) at batch
   64, and keeps several of them for backward, so it can't fit on an 80 GB GPU.
   The neighbour form computes the same attention over each node's neighbours
-  (at most 18 here). The week 2 job keeps the dense GAT, as in the notebook.
+  (at most 18 here). The 4-district jobs (search, week 3, week 2) keep the dense
+  GAT, as in the notebooks.
+- Model baselines (9-district tasks 25-30): `fc_h64` and `bspline_h64` swap only
+  the head (same GAT -> GCN -> GRU backbone); `gru_fc_h64` is `--model gru`, a
+  GRU over each sensor's own history with the `fc_h64` head and no graph layers,
+  so it shows how much the GAT and GCN add.
 - Host memory: the 9 districts at 15-min resolution take 6.9 GB as float32, and
   the loader streams each file so the 5-min data is never held in full. See
   "9 districts" in `README_PHASE2.md` for the measured peak.
-- Scratch is not backed up and old files are purged. Copy the results back once
-  the jobs are done.
-- Seeds 1 and 2 of week 2 run on a different GPU from the Colab T4 used for
-  seed 0, so the runs are not bit-identical to what Colab would give. Each run
-  is still a valid sample for mean ± std.
-- Environment variables both jobs accept: `FEDKAN` (base folder, default
+- Seed-0 result files copied from Drive (the Colab runs) are skipped rather
+  than rerun, since they have the same names. Leave them out to get every seed
+  from nibi; runs on different GPUs are not bit-identical.
+- Environment variables the jobs accept: `FEDKAN` (base folder, default
   `$SCRATCH/fedkan`), `DATA`, `OUT`, `VENV`. The 9-district job also takes
   `ROUNDS`, `BATCH`, `MAX_TRAIN_BATCHES`, `TRAFFIC_COEF_JSON` and
-  `SIGNED_COEF_JSON`. See the header of each `.sbatch` file.
+  `SIGNED_COEF_JSON`; the week 3 job takes `ROUNDS` and the two coefficient
+  paths. See the header of each `.sbatch` file. Set `OUT` only when submitting
+  one file by hand: `submit_all.sh` passes the environment to every job.

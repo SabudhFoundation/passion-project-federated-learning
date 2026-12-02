@@ -42,6 +42,9 @@ def get_args():
     p.add_argument("--data", default="data_synth",
                    help="folder of district_* subfolders, or several comma-separated "
                         "folders (e.g. data_real,data_hold for all 9 districts)")
+    p.add_argument("--model", choices=["stgnn", "gru"], default="stgnn",
+                   help="stgnn = GAT -> GCN -> GRU -> head; gru = GRU -> head with no graph "
+                        "layers (baseline; the adjacency is loaded but not used)")
     p.add_argument("--head", choices=["fc", "taylor", "bspline"], default="fc")
     p.add_argument("--rounds", type=int, default=15)
     p.add_argument("--local-epochs", type=int, default=1)
@@ -243,7 +246,7 @@ def main():
         peak_memory_mb,
         prepare_all_districts,
     )
-    from src.models.stgnn import STGNN, neighbor_list
+    from src.models.stgnn import MODELS, neighbor_list
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -285,7 +288,7 @@ def main():
 
     # One global model. Head-independent params are what FedAvg averages.
     def new_model():
-        return STGNN(
+        return MODELS[args.model](
             n_nodes=clients_np[0]["n_nodes"],   # only used to size head input; N-agnostic otherwise
             in_features=n_features,
             head=args.head,
@@ -297,7 +300,7 @@ def main():
         ).to(device)
 
     global_model = new_model()
-    print(f"Head={args.head}  |  head params: {global_model.head_params():,}  "
+    print(f"Model={args.model}  |  Head={args.head}  |  head params: {global_model.head_params():,}  "
           f"|  total params: {global_model.n_params():,}")
     print(f"Clients: {len(partitions)}  |  rounds: {args.rounds}  |  "
           f"resample: {args.resample}  |  batch: {args.batch_size}  |  device: {device}  |  "

@@ -147,6 +147,39 @@ class STGNN(nn.Module):
     def head_params(self) -> int:
         return sum(p.numel() for p in self.head.parameters() if p.requires_grad)
 
+
+class GRUBaseline(STGNN):
+    """GRU -> LayerNorm -> head, with no graph layers: every sensor is forecast from its
+    own history alone, with weights shared across sensors. A baseline for how much the
+    GAT and GCN add. Same constructor, forward signature and head options as STGNN;
+    the adjacency arguments are accepted and ignored.
+    """
+
+    def __init__(self, n_nodes: int, in_features: int = 1, gru_hidden: int = 64,
+                 gru_layers: int = 2, gru_dropout: float = 0.2, **kwargs):
+        super().__init__(n_nodes, in_features=in_features, gru_hidden=gru_hidden,
+                         gru_layers=gru_layers, gru_dropout=gru_dropout, **kwargs)
+        del self.gat, self.gcn
+        self.gru = nn.GRU(
+            input_size=in_features,
+            hidden_size=gru_hidden,
+            num_layers=gru_layers,
+            batch_first=True,
+            dropout=gru_dropout if gru_layers > 1 else 0.0,
+        )
+
+    def forward(self, x, adj_mask=None, adj_norm=None):
+        """x: (B, T, N, F_in) -> (B, N, horizon)"""
+        B, T, N, Fin = x.shape
+        xs = x.permute(0, 2, 1, 3).reshape(B * N, T, Fin)
+        out, _ = self.gru(xs)
+        z = self.norm(out[:, -1, :])
+        return self.head(z).reshape(B, N, self.horizon)
+
+
+MODELS = {"stgnn": STGNN, "gru": GRUBaseline}
+
+
 def normalise_adjacency(adj: torch.Tensor) -> torch.Tensor:
     """Symmetric normalisation with self-loops: D^-1/2 (A + I) D^-1/2."""
     a = adj + torch.eye(adj.shape[0], device=adj.device, dtype=adj.dtype)

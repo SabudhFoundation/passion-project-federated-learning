@@ -1,13 +1,13 @@
 #!/bin/bash
 #SBATCH --job-name=fedkan_9d
-#SBATCH --array=0-24
+#SBATCH --array=0-30
 #SBATCH --gpus-per-node=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=3:00:00
 #
-# Week 3 on all 9 LargeST districts (3,4,5,6,7,8,10,11,12), Taylor KAN o1 h64,
-# 15-min data, 5 rounds, scored on the test split.
+# Week 3 on all 9 LargeST districts (3,4,5,6,7,8,10,11,12), Taylor KAN o1 h64
+# (plus head and model baselines), 15-min data, 5 rounds, scored on the test split.
 #
 #   tasks  0-20  7 aggs x seeds 0,1,2, sync:
 #                fedavg fedprox fedyogi fednova traffic traffic_penalize traffic_signed
@@ -15,11 +15,14 @@
 #   tasks 21-24  async at seed 0: fedavg buffered, fedavg staleness,
 #                traffic_signed buffered, traffic_signed staleness
 #                (the sync runs of these two are tasks 0 and 6)
+#   tasks 25-30  model baselines at seed 0, sync, fedavg and traffic_signed each:
+#                fc_h64 (MLP head), bspline_h64 (B-spline KAN head, grid 8, order 3),
+#                gru_fc_h64 (GRU -> fc_h64 head, no GAT/GCN: --model gru)
 #
 # Submit from phase2/ with CCDB_ACCOUNT set; the script submits itself with
 # --account=$CCDB_ACCOUNT (#SBATCH lines cannot read environment variables):
 #     export CCDB_ACCOUNT=def-...
-#     bash ccdb/run_9districts.sbatch                # all 25 tasks
+#     bash ccdb/run_9districts.sbatch                # all 31 tasks
 #     bash ccdb/run_9districts.sbatch --array=0      # just one task (timing check)
 #
 # Environment (all optional):
@@ -63,20 +66,30 @@ mkdir -p "$OUT"
 AGGS=(fedavg fedprox fedyogi fednova traffic traffic_penalize traffic_signed)
 SEEDS=(0 1 2)
 ASYNC=("fedavg buffered" "fedavg staleness" "traffic_signed buffered" "traffic_signed staleness")
+BASELINES=("fc_h64 fedavg" "fc_h64 traffic_signed" "bspline_h64 fedavg" "bspline_h64 traffic_signed"
+           "gru_fc_h64 fedavg" "gru_fc_h64 traffic_signed")
+declare -A HEAD_FLAGS=(
+    [taylor_o1_h64]="--head taylor --taylor-order 1 --kan-hidden 64"
+    [fc_h64]="--head fc --kan-hidden 64"
+    [bspline_h64]="--head bspline --grid-size 8 --spline-order 3 --kan-hidden 64"
+    [gru_fc_h64]="--model gru --head fc --kan-hidden 64"
+)
 
 i=$SLURM_ARRAY_TASK_ID
 n_sync=$(( ${#AGGS[@]} * ${#SEEDS[@]} ))
+n_async=${#ASYNC[@]}
+HEAD=taylor_o1_h64
+MODE=sync
+SEED=0
 if [ "$i" -lt "$n_sync" ]; then
     AGG=${AGGS[$(( i % ${#AGGS[@]} ))]}
     SEED=${SEEDS[$(( i / ${#AGGS[@]} ))]}
-    MODE=sync
-else
+elif [ "$i" -lt $(( n_sync + n_async )) ]; then
     read -r AGG MODE <<< "${ASYNC[$(( i - n_sync ))]}"
-    SEED=0
+else
+    read -r HEAD AGG <<< "${BASELINES[$(( i - n_sync - n_async ))]}"
 fi
 
-HEAD=taylor_o1_h64
-HEAD_FLAGS="--head taylor --taylor-order 1 --kan-hidden 64"
 if [ "$MODE" = sync ]; then
     NAME="${HEAD}_${AGG}_s${SEED}"
 else
@@ -92,7 +105,7 @@ coef_field() {   # coef_field file key default
 }
 need() {
     if [ ! -f "$1" ]; then
-        echo "missing $1 (copy it from Drive, see ccdb/README.md)" >&2
+        echo "missing $1 (see ccdb/README.md)" >&2
         exit 1
     fi
 }
@@ -113,11 +126,11 @@ case "$AGG" in
                    --agg-temp "$(coef_field "$SIGNED_COEF_JSON" temp 1.0)") ;;
 esac
 
-echo "task $i: $NAME | agg $AGG | mode $MODE | seed $SEED | data $DATA"
+echo "task $i: $NAME | head $HEAD | agg $AGG | mode $MODE | seed $SEED | data $DATA"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 
 TMP="$OUT/.tmp_${NAME}_${SLURM_JOB_ID}.json"
-python run_federated_local.py $HEAD_FLAGS \
+python run_federated_local.py ${HEAD_FLAGS[$HEAD]} \
     --data "$DATA" --resample 3 --batch-size "$BATCH" --gat neighbors \
     --rounds "$ROUNDS" --seed "$SEED" --eval-split test --mode "$MODE" \
     --max-train-batches "$MAX_TRAIN_BATCHES" \

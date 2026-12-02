@@ -68,7 +68,7 @@ def sort_key(item):
     a = runs[0]["args"]
     agg = agg_name(runs[0])
     mode = a.get("mode", "sync")
-    return (a.get("head", ""), AGG_ORDER.index(agg) if agg in AGG_ORDER else 99,
+    return (a.get("model", "stgnn") != "stgnn", a.get("head", ""), AGG_ORDER.index(agg) if agg in AGG_ORDER else 99,
             MODE_ORDER.index(mode) if mode in MODE_ORDER else 99, label)
 
 
@@ -92,6 +92,8 @@ def summarize(folder, title=None):
         if len(clients) > 1:
             warn.append(f"{label}: runs have different client lists")
         d = [agg_name(runs[0]), f"mode {a.get('mode', 'sync')}"]
+        if a.get("model", "stgnn") != "stgnn":
+            d.insert(0, f"model {a['model']} (no graph layers)")
         if a["agg"] == "traffic":
             d.append("coef " + ",".join(f"{c:g}" for c in a["agg_coef"]))
             d.append(f"floor {a['agg_floor']:g}")
