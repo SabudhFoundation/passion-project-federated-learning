@@ -225,3 +225,7 @@ data_synth/
 # real LargeST district data (too big for git)
 phase2/data_real/
 phase2/data_hold/
+
+# PEMS04 / PEMS08 written by phase2/scripts/prepare_pems.py
+phase2/data_pems*/
+phase2/pems_raw/

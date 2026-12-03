@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=fedkan_w3
 #SBATCH --array=0-20
-#SBATCH --gpus-per-node=1
+#SBATCH --gpus-per-node=nvidia_h100_80gb_hbm3_2g.20gb:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=3:00:00

@@ -15,7 +15,17 @@ dependencies:
 76 GPU tasks in all, plus the CPU pick. The three jobs in step 3 start once the
 pick has succeeded (`afterok`) and run side by side.
 
-Each GPU task is one run on one GPU (`--gpus-per-node=1 --mem=32G --time=3:00:00`).
+Each GPU task is one run on one GPU (`--mem=32G --time=3:00:00`). Nibi
+rejects a bare `--gpus-per-node=1`, so every job names the GPU type:
+
+- `run_signed_search.sbatch`, `run_week3_4d.sbatch`, `run_week2_seeds.sbatch`
+  (4 districts) and `run_pems.sbatch`:
+  `#SBATCH --gpus-per-node=nvidia_h100_80gb_hbm3_2g.20gb:1`, a 2g.20gb MIG
+  slice of an H100 (20 GB), enough for these small graphs and quicker to get
+  through the queue;
+- `run_9districts.sbatch`: `#SBATCH --gpus-per-node=h100:1`, a whole 80 GB
+  H100, since the 9 districts include the largest graphs (district 4, N = 2352).
+
 A task whose result file already exists exits straight away, so running
 `submit_all.sh` again only redoes what is missing. Results are written to a
 temporary file and renamed when the run finishes, so a killed task never leaves
@@ -44,7 +54,7 @@ whenever `ssh` or `scp` asks.
 **1. Copy the code up** (PowerShell on your own machine):
 
 ```powershell
-scp C:\Users\ayuub\Downloads\fedkan\fedkan_code_v7.zip hagi1326@nibi.alliancecan.ca:
+scp C:\Users\ayuub\Downloads\fedkan\fedkan_code_v8.zip hagi1326@nibi.alliancecan.ca:
 ```
 
 The data is already on scratch:
@@ -58,7 +68,7 @@ The data is already on scratch:
 
 ```bash
 ssh hagi1326@nibi.alliancecan.ca
-mkdir -p ~/fedkan && unzip -o ~/fedkan_code_v7.zip -d ~/fedkan
+mkdir -p ~/fedkan && unzip -o ~/fedkan_code_v8.zip -d ~/fedkan
 cd ~/fedkan/phase2
 ```
 
@@ -147,6 +157,113 @@ and logs:
 
 ```powershell
 scp -r hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_week3 hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_9d hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_week2 hagi1326@nibi.alliancecan.ca:scratch/fedkan/logs C:\Users\ayuub\Downloads\fedkan\results\
+```
+
+## Second dataset: PEMS04 and PEMS08
+
+To check that the results carry over to another road network, the job
+`run_pems.sbatch` (`fedkan_pems`, 24 GPU tasks) runs `fedavg fedprox traffic
+traffic_signed` x seeds 0, 1, 2 x datasets `pems04 pems08`, `taylor_o1_h64`, 5
+rounds, test split, on the same MIG slice as the 4-district jobs, with a 1-hour
+limit per task (the graphs are small). It is not part
+of `submit_all.sh`; submit it on its own.
+
+The data are the standard ASTGCN / STSGCN versions: PEMS04 has 307 sensors and
+16992 steps (2018-01-01 to 2018-02-28), PEMS08 has 170 sensors and 17856 steps
+(2016-07-01 to 2016-08-31), both 5-min flow, plus a distance CSV of road
+segments. `scripts/prepare_pems.py` downloads them from the copy in the ASTGCN
+repository (`https://raw.githubusercontent.com/Davidham3/ASTGCN/master/data/PEMS04/pems04.npz`,
+`.../PEMS04/distance.csv`, and the same for `PEMS08/pems08.npz`), and:
+
+- builds the adjacency from the distance CSV with the same Gaussian kernel as the
+  LargeST districts, `exp(-d^2 / (2 sigma^2))` with sigma the std of the
+  distances, only on the listed road segments;
+- splits each network into 4 clients by spatial clustering: k-means (seed 0,
+  k-means++, 20 starts) on the spectral embedding of the adjacency (eigenvectors
+  2..4 of the normalised, regularised adjacency, rows scaled to unit length);
+- writes each client in the district format (`flow_temporal.npz` with the same
+  6 channels and time encodings, `adjacency.npz`, `metadata.npz` with the
+  original sensor ids, `info.json`), flow z-scored with the mean/std of the
+  client's training span. The runner reads `client_*` folders as it reads
+  `district_*` ones.
+
+The road graphs are sparse and tree-like (PEMS04 is in 12 disconnected pieces),
+so the clusters are uneven. With seed 0 the sizes were (computed locally) PEMS04
+[246, 24, 27, 10] and PEMS08 [70, 50, 21, 29]; the script prints them, so check
+that nibi gives the same. A sensor whose only roads go to other clients gets a
+self loop so the GAT has something to attend to (6 in PEMS04 client 0, 1 in
+PEMS08 client 0).
+
+The data are used at their native 5-min resolution (`RESAMPLE=1`), as in the
+PEMS literature, so the 5 forecast steps are 5 to 25 min ahead (`summarize.py`
+labels them that way; the runner's own per-step printout always says 15-min
+steps). `RESAMPLE=3 bash ccdb/run_pems.sbatch` would use 15-min steps like the
+LargeST jobs; give it a different `OUT` so the two are not mixed.
+
+`traffic` reads `results_week2/best_coef.json` and `traffic_signed` reads
+`results_week3/best_signed_coef.json`, both written by the main pipeline, so
+submit this once the pick job (`fedkan_pick`) has finished. The submit script
+warns if either file is missing.
+
+**1. Copy the code up** (PowerShell on your own machine), as in step 1 above:
+
+```powershell
+scp C:\Users\ayuub\Downloads\fedkan\fedkan_code_v8.zip hagi1326@nibi.alliancecan.ca:
+```
+
+**2. Unzip and prepare the data** (on nibi; the login nodes have internet, the
+compute nodes don't, so run this on the login node; it takes under a minute):
+
+```bash
+ssh hagi1326@nibi.alliancecan.ca
+mkdir -p ~/fedkan && unzip -o ~/fedkan_code_v8.zip -d ~/fedkan
+cd ~/fedkan/phase2
+module load python/3.11 && source ~/fedkan_env/bin/activate
+python -m unittest discover -s tests
+python scripts/prepare_pems.py --out $SCRATCH/fedkan
+ls $SCRATCH/fedkan/data_pems04 $SCRATCH/fedkan/data_pems08
+```
+
+This writes `$SCRATCH/fedkan/data_pems04/client_0..3` and
+`$SCRATCH/fedkan/data_pems08/client_0..3`, and keeps the downloads in
+`$SCRATCH/fedkan/pems_raw/`. If the download fails, the script prints the URLs:
+download them on your own machine and copy them into `pems_raw/` with these
+names, then run the script again:
+
+```powershell
+scp pems04.npz hagi1326@nibi.alliancecan.ca:scratch/fedkan/pems_raw/pems04.npz
+scp distance.csv hagi1326@nibi.alliancecan.ca:scratch/fedkan/pems_raw/pems04_distance.csv
+# and pems08.npz -> pems_raw/pems08.npz, PEMS08 distance.csv -> pems_raw/pems08_distance.csv
+```
+
+**3. Submit:**
+
+```bash
+export CCDB_ACCOUNT=def-sukhjit-ab
+bash ccdb/run_pems.sbatch
+```
+
+If the pick job is still queued or running, make the PEMS job wait for it:
+
+```bash
+bash ccdb/run_pems.sbatch --dependency=afterok:<pick job id> --kill-on-invalid-dep=yes
+```
+
+**4. Check and summarise:**
+
+```bash
+squeue -u hagi1326
+tail -f ~/scratch/fedkan/logs/fedkan_pems_<jobid>_<task>.out
+python ccdb/summarize.py ~/scratch/fedkan/results_pems/pems04
+python ccdb/summarize.py ~/scratch/fedkan/results_pems/pems08
+```
+
+Task i is dataset i / 12 (pems04 first), seed (i % 12) / 4, agg i % 4. Results
+go to `$SCRATCH/fedkan/results_pems/<dataset>/taylor_o1_h64_<agg>_s<seed>.json`.
+Copy them back as in step 7:
+
+```powershell
+scp -r hagi1326@nibi.alliancecan.ca:scratch/fedkan/results_pems C:\Users\ayuub\Downloads\fedkan\results\
 ```
 
 ## Settings and notes

@@ -161,17 +161,21 @@ def _stream_npz_3d(path, factor: int, chunk_mb: int = 256):
     return None
 
 
+CLIENT_DIR_PATTERNS = ("district_*", "client_*")   # LargeST districts, PEMS spatial clients
+
+
 def find_district_dirs(data: str):
-    """district_* folders under one folder or several comma-separated ones.
+    """district_* (or client_*, see scripts/prepare_pems.py) folders under one
+    folder or several comma-separated ones.
 
     Sorted by folder name (so a single folder gives the same client order as
     before). The same district name in two folders is an error.
     """
     dirs = []
     for root in [d.strip() for d in str(data).split(",") if d.strip()]:
-        found = sorted(Path(root).glob("district_*"))
+        found = sorted({p for pat in CLIENT_DIR_PATTERNS for p in Path(root).glob(pat)})
         if not found:
-            raise FileNotFoundError(f"no district_* folders under {root}")
+            raise FileNotFoundError(f"no district_* or client_* folders under {root}")
         dirs += [p for p in found if p.is_dir()]
     names = [p.name for p in dirs]
     dup = sorted({n for n in names if names.count(n) > 1})
