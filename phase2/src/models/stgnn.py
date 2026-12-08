@@ -1,4 +1,4 @@
-"""STGNN model: GAT -> GCN -> GRU -> LayerNorm -> head.
+"""STGNN model: GAT -> GCN (+ input skip) -> GRU -> LayerNorm -> head.
 Dense adjacency (no torch-geometric). Head is 'fc', 'taylor' or 'bspline'."""
 
 import torch
@@ -43,10 +43,18 @@ class DenseGAT(nn.Module):
     neighbours, up to float rounding). The dense form builds (B, N, N) tensors,
     which for the largest LargeST districts (N = 2352) is ~17 GB each at batch 64;
     the neighbour form builds (B, N, D, F) with D the max degree (18 there).
+
+    self_loops=True (the default, as in Velickovic et al.) lets every sensor attend
+    to itself as well as to its neighbours, whether or not the mask has a diagonal.
+    The adjacency built from coordinates has none, so with self_loops=False a
+    sensor's GAT output is a mix of its neighbours' features only and its own
+    reading is dropped (the v8 bug, see scripts/diagnose_stgnn.py).
     """
 
-    def __init__(self, in_features: int, out_features: int, dropout: float = 0.1):
+    def __init__(self, in_features: int, out_features: int, dropout: float = 0.1,
+                 self_loops: bool = True):
         super().__init__()
+        self.self_loops = self_loops
         self.lin = nn.Linear(in_features, out_features, bias=False)
         self.att_src = nn.Parameter(torch.empty(1, 1, out_features))
         self.att_dst = nn.Parameter(torch.empty(1, 1, out_features))
@@ -60,6 +68,12 @@ class DenseGAT(nn.Module):
         a_dst = (h * self.att_dst).sum(-1)    # (B, N)
         if isinstance(adj_mask, (tuple, list)):
             idx, valid = adj_mask             # (N, D)
+            if self.self_loops:
+                # self in column 0; drop a self entry already in the list
+                own = torch.arange(idx.shape[0], device=idx.device).unsqueeze(1)
+                valid = torch.cat([torch.ones_like(own, dtype=torch.bool),
+                                   valid & (idx != own)], dim=1)
+                idx = torch.cat([own, idx], dim=1)
             e = F.leaky_relu(a_src.unsqueeze(2) + a_dst[:, idx], 0.2)   # (B, N, D)
             e = e.masked_fill(~valid.unsqueeze(0), float("-inf"))
             alpha = torch.softmax(e, dim=-1)
@@ -67,13 +81,25 @@ class DenseGAT(nn.Module):
             return torch.einsum("bnd,bndf->bnf", alpha, h[:, idx])
         # e[b,i,j] = LeakyReLU(a_src[i] + a_dst[j])
         e = F.leaky_relu(a_src.unsqueeze(2) + a_dst.unsqueeze(1), 0.2)
-        e = e.masked_fill(adj_mask.unsqueeze(0) == 0, float("-inf"))
+        keep = adj_mask != 0
+        if self.self_loops:
+            keep = keep | torch.eye(keep.shape[0], dtype=torch.bool, device=keep.device)
+        e = e.masked_fill(~keep.unsqueeze(0), float("-inf"))
         alpha = torch.softmax(e, dim=-1)
         alpha = F.dropout(alpha, self.dropout, self.training)
         return torch.bmm(alpha, h)
 
 class STGNN(nn.Module):
-    """GAT -> GCN -> GRU -> LayerNorm -> head."""
+    """GAT -> GCN (+ input skip) -> GRU -> LayerNorm -> head.
+
+    gat_self_loops: the GAT attends to the sensor itself as well as its neighbours.
+    input_skip: a linear projection of each sensor's own inputs is added to the
+    graph features before the GRU (a residual path), so the GRU always sees the
+    sensor's own level and the graph layers only have to add neighbourhood context.
+    Both default to True. With both False this is the v8 model, which lost each
+    sensor's own reading (MAE 50.9 vs 19.0 for the GRU-only model on 9 districts).
+    The head sees the same (B*N, gru_hidden) input either way.
+    """
 
     def __init__(
         self,
@@ -90,14 +116,17 @@ class STGNN(nn.Module):
         spline_order: int = 3,
         kan_hidden=(64,),
         fc_dropout: float = 0.1,
+        gat_self_loops: bool = True,
+        input_skip: bool = True,
     ):
         super().__init__()
         self.n_nodes = n_nodes
         self.horizon = horizon
         self.head_type = head
 
-        self.gat = DenseGAT(in_features, gnn_hidden)
+        self.gat = DenseGAT(in_features, gnn_hidden, self_loops=gat_self_loops)
         self.gcn = DenseGCN(gnn_hidden, gnn_hidden)
+        self.skip = nn.Linear(in_features, gnn_hidden) if input_skip else None
         self.gru = nn.GRU(
             input_size=gnn_hidden,
             hidden_size=gru_hidden,
@@ -131,6 +160,8 @@ class STGNN(nn.Module):
         xs = x.reshape(B * T, N, Fin)
         hs = F.elu(self.gat(xs, adj_mask))
         hs = F.elu(self.gcn(hs, adj_norm))
+        if self.skip is not None:
+            hs = hs + self.skip(xs)           # the sensor's own inputs, unsmoothed
         C = hs.shape[-1]
 
         # Temporal encoding, per node.
@@ -159,7 +190,7 @@ class GRUBaseline(STGNN):
                  gru_layers: int = 2, gru_dropout: float = 0.2, **kwargs):
         super().__init__(n_nodes, in_features=in_features, gru_hidden=gru_hidden,
                          gru_layers=gru_layers, gru_dropout=gru_dropout, **kwargs)
-        del self.gat, self.gcn
+        del self.gat, self.gcn, self.skip
         self.gru = nn.GRU(
             input_size=in_features,
             hidden_size=gru_hidden,

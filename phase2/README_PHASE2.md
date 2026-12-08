@@ -50,7 +50,8 @@ default `--gat dense` keeps earlier results reproducible.
 Async flags (`--mode buffered` or `staleness`, see "Async aggregation" below):
 `--buffer-size` (default 2), `--staleness-alpha` (default 0.5, staleness mode only),
 `--delay-spread` and `--delay-jitter` (simulated client speeds, default 0.5 and 0.2,
-seeded by `--seed`). `--mode sync` (default) is the original round-based loop.
+seeded by `--seed`), `--async-server-lr` (server learning rate, default
+buffer size / (2 x clients); see "Async aggregation"). `--mode sync` (default) is the original round-based loop.
 
 Traffic-aware flags: `--agg-coef a,b,g,d,e,h` sets (α, β, γ, δ, ε, η) of Eq. 14
 below (default all 1.0), and `--agg-floor` sets the FedAvg share (default 0.1).
@@ -67,7 +68,7 @@ src/
   models/
     kan_params.py     param-count helpers (no torch)
     taylor_kan.py     Taylor KAN layer
-    stgnn.py          GAT -> GCN -> GRU -> LayerNorm -> head
+    stgnn.py          GAT -> GCN (+ input skip) -> GRU -> LayerNorm -> head
   federated/
     client_app.py     Flower client
     server_app.py     Flower server (FedAvg or buffered async)
@@ -100,6 +101,43 @@ verify_data_pipeline.py
   strategy.
 - The parity check: Flower + FedAvg should reproduce the Phase 1 numbers
   (MAE 3.70, R2 0.98) before trusting the port.
+
+## v9 fixes
+
+**STGNN lost each sensor's own reading.** The adjacency built from sensor
+coordinates has no self-loops, and the v8 GAT masked attention to the adjacency,
+so a sensor's GAT output was a mix of its neighbours' features only. The GCN then
+averaged again, and there was no other path from the input to the GRU, so the
+sensor's own level only came back diluted and mixed with its 2-hop
+neighbourhood. On 9 districts the v8 STGNN scored test MAE 50.9 against 19.0 for
+the GRU-only model, flat across forecast steps (49 to 53 vs 13 to 25), with every
+head the same. The fix in `src/models/stgnn.py`: the GAT attends to the sensor
+itself (`self_loops=True`, for both the dense and the neighbour-list form), and
+a linear projection of the sensor's own inputs is added to the graph features
+before the GRU (`input_skip=True`). The head still gets the same
+(B x N, `gru_hidden`) input, so the FC, Taylor and B-spline heads plug in
+unchanged; the model gains 6 x 32 + 32 = 224 parameters. Self-loops alone are
+not enough: with them the GAT and GCN still average the sensor with its
+neighbours through the same weights, and the own-signal test below still fails;
+the input skip is what fixes it. `STGNN(..., gat_self_loops=False,
+input_skip=False)` is the v8 model.
+
+Tests: `TestSTGNNKeepsOwnSignal` (`tests/test_models.py`), a task where each
+sensor's target is its own level and the neighbours carry no information about
+it. After 150 steps the GRU-only model reaches MSE 0.004 (target variance 2.25),
+the fixed STGNN matches it, and the v8 STGNN stays at 1.52.
+`test_gat_self_loops_dense_and_neighbor_list_agree` (`tests/test_baselines.py`)
+checks the two GAT forms still agree when the mask already has some self-loops.
+
+Central diagnostic on district 5 (`scripts/diagnose_stgnn.py`, CPU, batch 16,
+60 batches per epoch, val split, 800 windows): the GRU-only model reached val
+MAE 10.30 (R2 0.959) after 4 epochs; the v8 STGNN was at 36.72 (R2 0.599) after 3,
+with its predictions correlating more with the neighbours' mean target (0.944)
+than with the sensor's own (0.937). The run was stopped there (the machine ran
+low on memory), so the rest of the ablation table is still to be run.
+
+**Async diverged on 9 districts.** Undamped server step; fixed with a server
+learning rate. See "Async aggregation" below.
 
 ## Aggregation methods
 
@@ -442,12 +480,38 @@ $$
 
 $$
 \hat p_i = \frac{\pi_i \, d(s_i)}{\sum_{j \in \mathcal{B}} \pi_j \, d(s_j)}, \qquad
-g^{v+1} = \sum_{i \in \mathcal{B}} \hat p_i \, \tilde w_i
+\bar w = \sum_{i \in \mathcal{B}} \hat p_i \, \tilde w_i
         = g^{v} + \sum_{i \in \mathcal{B}} \hat p_i \left(w_i - g^{b_i}\right)
 $$
 
-The second form is FedBuff's server step with server learning rate 1, applying the
-weighted mean of the client deltas $w_i - g^{b_i}$.
+5. Server step with learning rate $\eta$ = `--async-server-lr`, i.e. $g^{v+1} = g^v + \eta\,(\bar w - g^v)$:
+
+$$
+g^{v+1} = g^{v} + \eta \sum_{i \in \mathcal{B}} \hat p_i \left(w_i - g^{b_i}\right)
+$$
+
+This is FedBuff's server step, applying the weighted mean of the client deltas
+$w_i - g^{b_i}$, damped by $\eta$. The default is $\eta = M / (2K)$ (0.25 for 4
+districts, 0.111 for 9, both with $M = 2$), capped at 1.
+
+**Why the server learning rate (v9 fix).** Up to v8 the runner used $\eta = 1$.
+On 9 districts with $M = 2$ (staleness mean 3.56, max 9) buffered and staleness
+runs diverged: test MAE 700 to 900 against about 50 for sync. In a sync round the
+global moves once, by the mean of all $K$ deltas. With $M < K$ it moves $K/M$
+times per round equivalent, and each delta was computed from a global $s$
+versions old. A full local epoch takes a client most of the way to its own
+optimum, so a delta is roughly (client optimum $- g^{b_i}$). Added on top of a
+global that has already moved toward it, it overshoots, and with $\eta = 1$ the
+overshoots compound. The staleness discount does not help, because it is
+renormalised within the buffer (step 4): a buffer of two equally stale updates
+gets weights 1/2, 1/2, the same as two fresh ones. $\eta = M/K$ makes the total
+movement per round equivalent match sync, but still rings at 5 rounds when local
+training nearly converges (up to 2.5x the sync loss in the 9-client simulation);
+$\eta = M/(2K)$ stays within 1.5x. `TestNineClientStability` in
+`tests/test_async_aggregation.py` checks the default stays within 2x of sync over
+5 delay seeds and that $\eta = 1$ diverges. With a full buffer ($M = K$) and zero
+delays, pass `--async-server-lr 1` to reproduce sync exactly (the aggregator's
+own default is still 1, which the sync-equivalence tests use).
 
 **Traffic-aware weights in async.** The same Eqs. 13-14, Algorithm 1 step 11 and
 floor as in sync, but computed over the updates in the buffer rather than over

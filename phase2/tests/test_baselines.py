@@ -178,6 +178,28 @@ class TestNeighborGAT(unittest.TestCase):
         for a, b in zip(g1, g2):
             torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-5)
 
+    def test_gat_self_loops_dense_and_neighbor_list_agree(self):
+        # a mask with some self-loops already on the diagonal (prepare_pems.py adds
+        # them for isolated sensors) must not count the sensor twice
+        from src.models.stgnn import DenseGAT, neighbor_list
+        torch.manual_seed(1)
+        N = 12
+        A = (torch.rand(N, N) < 0.3).float()
+        A = ((A + A.T) > 0).float()
+        A.fill_diagonal_(0)
+        A[3, 3] = A[7, 7] = 1.0
+        A[5, :] = A[:, 5] = 0.0
+        A[5, 5] = 1.0                    # isolated sensor with only a self-loop
+        gat = DenseGAT(6, 8).eval()
+        x = torch.randn(4, N, 6)
+        torch.testing.assert_close(gat(x, neighbor_list(A)), gat(x, A), rtol=1e-5, atol=1e-6)
+        # with self-loops the isolated sensor attends only to itself
+        torch.testing.assert_close(gat(x, A)[:, 5], gat.lin(x)[:, 5], rtol=1e-5, atol=1e-6)
+        # and a sensor's output depends on its own features
+        x2 = x.clone()
+        x2[:, 0] += 1.0
+        self.assertGreater((gat(x2, A)[:, 0] - gat(x, A)[:, 0]).abs().max().item(), 1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

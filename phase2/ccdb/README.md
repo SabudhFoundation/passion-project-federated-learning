@@ -1,5 +1,45 @@
 # Running on the Alliance cluster (nibi)
 
+## v9: re-run on the fixed model (`submit_fix.sh`)
+
+v9 fixes two bugs found in the v8 results (details in `README_PHASE2.md`,
+"v9 fixes"): the STGNN lost each sensor's own reading (GAT without self-loops,
+no residual path; 9-district MAE 50.9 vs 19.0 for the GRU-only model), and the
+async modes diverged on 9 districts (undamped server step; MAE 700 to 900). The
+v8 STGNN numbers in `results_week2`, `results_week3` and `results_9d`, and the v8
+async numbers, are superseded. Re-run what is needed with:
+
+```bash
+cd ~/fedkan/phase2
+export CCDB_ACCOUNT=def-sukhjit-ab
+bash ccdb/submit_fix.sh              # 4 districts, 31 tasks -> $SCRATCH/fedkan/results_fix
+bash ccdb/submit_fix.sh --with-9d    # the same plus the optional 9-district job (7 tasks)
+```
+
+| job | GPU | time | tasks | results |
+|---|---|---|---|---|
+| `fedkan_fix_4d` | `nvidia_h100_80gb_hbm3_2g.20gb:1` | 0:45:00 | heads `taylor_o1_h64`, `taylor_o2_h16`, `fc_h64`, `bspline_h64` with `fedavg` x seeds 0,1,2 (12); `taylor_o1_h64` with `fedprox fednova traffic traffic_penalize traffic_signed` x seeds 0,1,2 (15); async `buffered`/`staleness` x `fedavg`/`traffic_signed`, seed 0 (4) | `$SCRATCH/fedkan/results_fix` |
+| `fedkan_fix_9d` (optional) | `h100:1` | 1:00:00 | `taylor_o1_h64` with `fedavg fedprox fednova traffic traffic_penalize traffic_signed`, plus `gru_fc_h64` (GRU only) with `fedavg`, seed 0 (7) | `$SCRATCH/fedkan/results_fix_9d` |
+
+All: 5 rounds, test split, 15-min data. The 4-district job uses the dense GAT,
+the 9-district one the neighbour-list GAT. Coefficients come from the existing
+`results_week2/best_coef.json` and `results_week3/best_signed_coef.json` (the
+script stops if either is missing). Async uses the default server learning rate
+buffer / (2 x clients) (0.25 for 4 districts). Task lists are in `run_fix.sbatch`;
+finished result files are skipped on a resubmit. Summaries:
+
+```bash
+module load python/3.11 && source ~/fedkan_env/bin/activate
+python ccdb/summarize.py ~/scratch/fedkan/results_fix
+python ccdb/summarize.py ~/scratch/fedkan/results_fix_9d
+```
+
+Each result json has a `model_fix` entry (`gat_self_loops`, `input_skip`) and,
+for async, `async.server_lr`; `summarize.py` flags v8 STGNN runs (no `model_fix`)
+in its details column.
+
+## The v8 experiment (`submit_all.sh`)
+
 The whole experiment runs on nibi from one command, `bash ccdb/submit_all.sh`;
 nothing depends on Colab or Drive. It submits five jobs chained with Slurm
 dependencies:
@@ -54,7 +94,7 @@ whenever `ssh` or `scp` asks.
 **1. Copy the code up** (PowerShell on your own machine):
 
 ```powershell
-scp C:\Users\ayuub\Downloads\fedkan\fedkan_code_v8.zip hagi1326@nibi.alliancecan.ca:
+scp C:\Users\ayuub\Downloads\fedkan\fedkan_code_v9.zip hagi1326@nibi.alliancecan.ca:
 ```
 
 The data is already on scratch:
@@ -68,7 +108,7 @@ The data is already on scratch:
 
 ```bash
 ssh hagi1326@nibi.alliancecan.ca
-mkdir -p ~/fedkan && unzip -o ~/fedkan_code_v8.zip -d ~/fedkan
+mkdir -p ~/fedkan && unzip -o ~/fedkan_code_v9.zip -d ~/fedkan
 cd ~/fedkan/phase2
 ```
 
@@ -208,7 +248,7 @@ warns if either file is missing.
 **1. Copy the code up** (PowerShell on your own machine), as in step 1 above:
 
 ```powershell
-scp C:\Users\ayuub\Downloads\fedkan\fedkan_code_v8.zip hagi1326@nibi.alliancecan.ca:
+scp C:\Users\ayuub\Downloads\fedkan\fedkan_code_v9.zip hagi1326@nibi.alliancecan.ca:
 ```
 
 **2. Unzip and prepare the data** (on nibi; the login nodes have internet, the
@@ -216,7 +256,7 @@ compute nodes don't, so run this on the login node; it takes under a minute):
 
 ```bash
 ssh hagi1326@nibi.alliancecan.ca
-mkdir -p ~/fedkan && unzip -o ~/fedkan_code_v8.zip -d ~/fedkan
+mkdir -p ~/fedkan && unzip -o ~/fedkan_code_v9.zip -d ~/fedkan
 cd ~/fedkan/phase2
 module load python/3.11 && source ~/fedkan_env/bin/activate
 python -m unittest discover -s tests

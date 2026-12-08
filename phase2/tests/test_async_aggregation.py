@@ -17,6 +17,7 @@ from src.federated.strategy_buffered_async import (  # noqa: E402
     STALENESS,
     BufferedAsyncAggregator,
     ClientUpdate,
+    async_server_lr,
     run_async,
 )
 from src.federated.traffic_aggregation import (  # noqa: E402
@@ -241,6 +242,72 @@ class TestScheduler(unittest.TestCase):
         self.assertNotEqual(a, c)
         self.assertAlmostEqual(float(ClientDelays(K, seed=3).base.mean()), 1.0, places=12)
         self.assertEqual([ClientDelays(K, spread=0, jitter=0)(c) for c in range(K)], [1.0] * K)
+
+
+class TestNineClientStability(unittest.TestCase):
+    """Regression test for the v8 async divergence on 9 districts.
+
+    9 clients with heterogeneous optima, the runner's delay model (ClientDelays,
+    spread 0.5, jitter 0.2) and buffer 2, so staleness is real (mean 3.56, max 9 at
+    seed 0, the same as the 9-district runs on Nibi). Local training takes a client
+    97% of the way to its own optimum, as a full local epoch roughly does. Same
+    budget as sync: 5 rounds x 9 updates.
+    """
+
+    N_CLIENTS, ROUNDS, BUFFER = 9, 5, 2
+    SHAPES = [(20,), (4, 5)]
+
+    def setUp(self):
+        rng = np.random.default_rng(0)
+        self.targets = [[rng.normal(size=s) for s in self.SHAPES] for _ in range(self.N_CLIENTS)]
+        self.sizes = [int(x) for x in rng.integers(1000, 5000, size=self.N_CLIENTS)]
+        self.init = [np.full(s, 5.0) for s in self.SHAPES]
+
+    def train(self, c, params):
+        return [p + 0.97 * (t - p) for p, t in zip(params, self.targets[c])], self.sizes[c]
+
+    def loss(self, g):
+        return float(np.mean([sum(((a - t) ** 2).sum() for a, t in zip(g, tgt))
+                              for tgt in self.targets]))
+
+    def simulate(self, mode, buffer_size, server_lr, delays):
+        agg = BufferedAsyncAggregator(mode=mode, buffer_size=buffer_size, server_lr=server_lr)
+        agg.initialise(self.init)
+        run_async(agg, self.N_CLIENTS, self.ROUNDS * self.N_CLIENTS, delays, self.train)
+        return self.loss(agg.get_global()), agg.summary()
+
+    def sync_loss(self):
+        loss, _ = self.simulate(BUFFERED, self.N_CLIENTS, 1.0, ClientDelays(self.N_CLIENTS, zero=True))
+        return loss
+
+    def test_default_server_lr_stays_within_2x_of_sync(self):
+        sync = self.sync_loss()
+        lr = async_server_lr(None, self.BUFFER, self.N_CLIENTS)
+        self.assertAlmostEqual(lr, 2 / 18)
+        for seed in range(5):
+            delays = ClientDelays(self.N_CLIENTS, seed=seed, spread=0.5, jitter=0.2)
+            for mode in (BUFFERED, STALENESS):
+                with self.subTest(mode=mode, seed=seed):
+                    loss, s = self.simulate(mode, self.BUFFER, lr, delays)
+                    self.assertGreater(s["mean_staleness"], 2.0)
+                    self.assertLess(loss, 2 * sync, f"{mode} seed {seed}: {loss:.1f} vs sync {sync:.1f}")
+        _, s = self.simulate(BUFFERED, self.BUFFER, lr,
+                        ClientDelays(self.N_CLIENTS, seed=0, spread=0.5, jitter=0.2))
+        self.assertAlmostEqual(s["mean_staleness"], 3.56, places=2)
+        self.assertEqual(s["max_staleness"], 9)
+
+    def test_v8_undamped_server_step_diverges(self):
+        # documents the bug: server lr 1 (the v8 runner) ends far above sync
+        sync = self.sync_loss()
+        delays = ClientDelays(self.N_CLIENTS, seed=0, spread=0.5, jitter=0.2)
+        for mode in (BUFFERED, STALENESS):
+            loss, _ = self.simulate(mode, self.BUFFER, 1.0, delays)
+            self.assertGreater(loss, 100 * sync, mode)
+
+    def test_default_is_one_with_a_full_buffer_cap(self):
+        self.assertEqual(async_server_lr(None, 9, 9), 0.5)
+        self.assertEqual(async_server_lr(None, 40, 9), 1.0)
+        self.assertEqual(async_server_lr(0.3, 2, 9), 0.3)
 
 
 if __name__ == "__main__":

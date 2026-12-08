@@ -26,6 +26,7 @@ from src.federated.strategy_buffered_async import (
     STALENESS,
     SYNC,
     BufferedAsyncAggregator,
+    async_server_lr,
     run_async,
 )
 from src.federated.traffic_aggregation import (
@@ -107,6 +108,12 @@ def get_args():
                    help="async only: aggregate once this many updates have landed")
     p.add_argument("--staleness-alpha", type=float, default=0.5,
                    help="staleness mode only: weight discount (1+s)^-alpha")
+    p.add_argument("--async-server-lr", type=float, default=None,
+                   help="async only: server learning rate eta, global <- global + eta * "
+                        "(weighted mean of the buffered client deltas), as in FedBuff. "
+                        "Default: buffer_size / (2 * n_clients), so each update moves the "
+                        "global by half the share it gets in a sync round. 1.0 is the "
+                        "undamped v8 rule, which diverged on 9 districts (see README_PHASE2.md)")
     p.add_argument("--delay-spread", type=float, default=0.5,
                    help="async only: client speeds b_k ~ LogNormal(0, spread), mean 1")
     p.add_argument("--delay-jitter", type=float, default=0.2,
@@ -114,6 +121,8 @@ def get_args():
     args = p.parse_args()
     if args.buffer_size < 1:
         p.error("--buffer-size must be >= 1")
+    if args.async_server_lr is not None and not 0 < args.async_server_lr <= 1:
+        p.error("--async-server-lr must be in (0, 1]")
     if args.staleness_alpha < 0:
         p.error("--staleness-alpha must be >= 0")
     if any(c < 0 for c in args.agg_coef) and not args.agg_signed:
@@ -157,11 +166,13 @@ def run_async_training(args, Z, global_sd, train_local, n_clients, set_state, gl
 
     delays = ClientDelays(n_clients, seed=args.seed, spread=args.delay_spread,
                           jitter=args.delay_jitter)
+    server_lr = async_server_lr(args.async_server_lr, args.buffer_size, n_clients)
     agg = BufferedAsyncAggregator(mode=args.mode, buffer_size=args.buffer_size,
-                                  staleness_alpha=args.staleness_alpha, weight_fn=weight_fn)
+                                  staleness_alpha=args.staleness_alpha, weight_fn=weight_fn,
+                                  server_lr=server_lr)
     agg.initialise(to_numpy(global_sd))
     total = args.rounds * n_clients
-    print(f"async {args.mode}: {total} updates, buffer {args.buffer_size}"
+    print(f"async {args.mode}: {total} updates, buffer {args.buffer_size}, server lr {server_lr:.4g}"
           + (f", alpha {args.staleness_alpha}" if args.mode == STALENESS else "")
           + " | client base times " + " ".join(f"{b:.2f}" for b in delays.base) + "\n", flush=True)
 
@@ -213,6 +224,7 @@ def run_async_training(args, Z, global_sd, train_local, n_clients, set_state, gl
     info = {
         "mode": args.mode,
         "buffer_size": args.buffer_size,
+        "server_lr": server_lr,
         "staleness_alpha": args.staleness_alpha if args.mode == STALENESS else None,
         "delay_spread": args.delay_spread,
         "delay_jitter": args.delay_jitter,
@@ -561,6 +573,9 @@ def main():
         with open(args.out, "w") as f:
             json.dump({"args": vars(args), "clients": [c["name"] for c in clients_np],
                        "head_params": n_head, "total_params": n_total,
+                       "model_fix": {"gat_self_loops": bool(getattr(getattr(global_model, "gat", None),
+                                                                    "self_loops", False)),
+                                     "input_skip": getattr(global_model, "skip", None) is not None},
                        "comm": comm, "agg": agg_info, "async": async_info, "rounds": history,
                        "memory": memory,
                        "final": {"split": args.eval_split, "fp32": final, "int8_head": final_int8}},

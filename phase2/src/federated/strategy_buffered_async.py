@@ -14,6 +14,28 @@ SYNC = "sync"
 BUFFERED = "buffered"
 STALENESS = "staleness"
 
+def async_server_lr(lr, buffer_size: int, n_clients: int) -> float:
+    """Server learning rate for async training: `lr` if given, else the default
+    buffer_size / (2 * n_clients), capped at 1.
+
+    Why it is needed: every aggregation adds the mean of the buffered deltas
+    w_k - g_base to the global. In a sync round the global moves once, by the mean
+    of all n deltas. With a buffer of K < n it moves n / K times per round
+    equivalent, and each delta was computed from a global that is s versions old
+    (s ~ n / K - 1 on average). A full local epoch takes a client most of the way to
+    its own optimum, so a delta is roughly (target - g_base); added on top of a
+    global that has already moved toward that target, it overshoots, and with
+    eta = 1 the overshoots compound (the v8 9-district async runs: staleness mean
+    3.56, max 9, test MAE 700 to 900 vs ~50 sync). eta = K / n makes the total
+    movement per round equivalent match sync but still rings at 5 rounds when
+    local training nearly converges; half of that stays within 1.5x of the sync
+    loss in the 9-client simulation (tests/test_async_aggregation.py).
+    """
+    if lr is not None:
+        return float(lr)
+    return min(1.0, buffer_size / (2.0 * n_clients))
+
+
 @dataclass
 class ClientUpdate:
     """One client's contribution, tagged with the global version it started from."""

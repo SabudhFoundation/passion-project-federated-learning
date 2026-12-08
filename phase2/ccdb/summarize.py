@@ -106,6 +106,11 @@ def summarize(folder, title=None):
                      f"tau {a['tau']:g}")
         if a.get("mode", "sync") != "sync":
             d.append(f"buffer {a['buffer_size']}")
+            lr = (runs[0].get("async") or {}).get("server_lr")
+            d.append(f"server lr {lr:.3g}" if lr is not None else "server lr 1 (v8)")
+        arch = runs[0].get("model_fix")
+        if a.get("model", "stgnn") == "stgnn" and arch is None:
+            d.append("v8 STGNN (no GAT self-loops, no input skip)")
         lines.append(f"{label:{w}}{seeds:>10}  {'/'.join(sorted(splits)):6}"
                      f"{a['rounds']:>7}  " + ", ".join(d))
     if warn:
